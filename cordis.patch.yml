@@ -1,0 +1,17 @@
+# dsh-shiori-bridge bundle patch
+#
+# 一行主机插件：13 个 bridge_* 工具（看 / 递 / 派 / 编排），
+# 外加给左侧栏面板用的同源 JSON 端点 /__bridge/panel。
+#
+# 回滚：删掉这条 insert（或把 enabled 设 false），重启 DSH。
+- insert:
+    - id: shiori-bridge
+      name: dsh-shiori-bridge
+      config:
+        # bridge_list 一次最多列出几个会话
+        maxSessions: 9
+        # bridge_read 默认回看几条消息
+        defaultRead: 6
+        # 探针槽位数量（bridge-probe-1..N，最多 9 个）；
+        # 也可以改用 probeSlots: [名字, ...] 自定义
+        probeCount: 3

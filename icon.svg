@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="A bridge between two sessions">
+  <rect width="64" height="64" rx="14" fill="#0b1a2a"/>
+  <path d="M12 43 Q32 19 52 43" fill="none" stroke="#6fd6e8" stroke-width="3" stroke-linecap="round" opacity="0.92"/>
+  <circle cx="12" cy="43" r="4.6" fill="#6fd6e8"/>
+  <circle cx="52" cy="43" r="4.6" fill="#6fd6e8"/>
+  <circle cx="32" cy="31.5" r="2.8" fill="#e8fbff"/>
+  <path d="M20 50 Q32 55 44 50" fill="none" stroke="#2f7f9c" stroke-width="2" stroke-linecap="round" opacity="0.5"/>
+</svg>

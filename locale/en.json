@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session bridge",
+    "description": "Bridge across DSH sessions: list, read, relay, dispatch to subagents, and run a small project board — local orchestration only, no messages leave this machine."
+  }
+}

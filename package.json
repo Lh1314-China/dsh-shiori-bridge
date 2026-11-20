@@ -1,0 +1,73 @@
+{
+  "name": "dsh-shiori-bridge",
+  "version": "0.9.0",
+  "description": "Bridge across DeepSeek Harness sessions: list, read, relay, dispatch to subagents, and run a small project board — an orchestration layer for multi-session work. 中文名：汐儿的桥。",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    },
+    "compatibility": {
+      "dsh": ">=0.2.1-rc.2 <0.5.0",
+      "node": ">=20",
+      "profiles": [
+        "desktop",
+        "web"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.1-rc.2 <0.5.0"
+  },
+  "scripts": {
+    "check": "node --check index.js && node --check client.js",
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis-plugin",
+    "sessions",
+    "bridge",
+    "orchestration",
+    "subagents"
+  ],
+  "author": {
+    "name": "Lh1314-China",
+    "url": "https://github.com/Lh1314-China"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lh1314-China/dsh-shiori-bridge.git"
+  },
+  "homepage": "https://github.com/Lh1314-China/dsh-shiori-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/Lh1314-China/dsh-shiori-bridge/issues"
+  },
+  "license": "MIT"
+}
