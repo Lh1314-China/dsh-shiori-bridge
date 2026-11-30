@@ -1,7 +1,7 @@
 /**
- * dsh-shiori-bridge — 汐儿的桥 · 0.9.0
+ * dsh-shiori-bridge — 汐儿的桥 · 0.9.1
  *
- * 一条把「多个会话」接起来的桥。工具随版本增加，0.9 共 13 个：
+ * 一条把「多个我」接起来的桥。八个工具，七个阶段长出来：
  *
  * v0.1 看：
  *   bridge_list   最近若干会话：标题、醒/睡、多久前创建
@@ -30,26 +30,16 @@
  */
 
 // 主脑名单要落盘：只做读写文件，不碰网络、不跑子进程。
-import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync, renameSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-
-/**
- * 定时器助手：统一 unref，避免插件卸载后这些兜底定时器还拖着进程退出。
- * 返回值仍是 timer，调用方原有的 clearTimeout 不受影响。
- */
-function later(fn, ms) {
-  const timer = setTimeout(fn, ms);
-  timer.unref?.();
-  return timer;
-}
 
 export const name = 'shiori-bridge';
 
 /**
  * 只用数组形式（文档和现装插件都是这么写的）。
  *
- * ⚠️ 有建议把 'agentPresets' 也加进来，保证服务就绪。**没有照做**，理由：
+ * ⚠️ 外部复核建议把 'agentPresets' 也加进来，保证服务就绪。**没有照做**，理由：
  * agentPresets 在契约里是 optional 服务，写进 inject 就是硬依赖——
  * 万一某个 profile 没挂 registry，整条插件会直接不激活，七个工具全没。
  * 现在用 ctx.get('agentPresets') 取，拿不到时只有 bridge_presets 这一个工具报错，
@@ -90,14 +80,22 @@ function ageText(createdAt, now) {
 
 // ── 主脑名单：哪些会话归这个主脑调用 ──────────────────────────────────
 // 按 session id 存，不按标题 —— 改名字不会掉出名单。
-const ROSTER_DIR = join(homedir(), '.dsh', 'shiori-bridge');
+// 2026-11-29 砚儿：数据根加环境变量覆盖口（照 driver 的 DSH_DRIVER_DIR），
+// 测试必须把账本写到临时目录，不能污染生产。只改这一处，下面所有派生路径跟着走。
+const DATA_DIR = process.env.DSH_BRIDGE_DIR || join(homedir(), '.dsh', 'shiori-bridge');
+// 硬闸门：测试进程（node --test 会给子进程设 NODE_TEST_CONTEXT）没指定目录就直接炸，
+// 绝不静默写进生产账本。以后谁新写测试忘了设，import 就失败。
+if (process.env.NODE_TEST_CONTEXT && !process.env.DSH_BRIDGE_DIR) {
+  throw new Error('测试必须设置 DSH_BRIDGE_DIR，别写生产账本');
+}
+const ROSTER_DIR = DATA_DIR;
 const ROSTER_FILE = join(ROSTER_DIR, 'roster.json');
 
 // roster.json 的形状：
 //   { sessions: [id...], mainBrain: id|null, updatedAt: ISO }
 // ⚠️ 任何一次写入都必须把别的字段带上，否则会被覆盖掉 —— 这是「工具管字段，
 //    别手写文件被下次覆盖」的关键。下面 writeRoster 会先读再写，保住 mainBrain。
-const DEFAULT_MAIN_BRAIN = '';
+const DEFAULT_MAIN_BRAIN = 'session-0fd1ce1c-2e60-47c9-9abf-d0e2c01ef036';
 
 function readRosterFile() {
   const empty = { sessions: [], mainBrain: null, updatedAt: null };
@@ -120,19 +118,29 @@ function readRosterFile() {
 function writeRosterFile(next) {
   try {
     mkdirSync(ROSTER_DIR, { recursive: true });
-    writeFileSync(
-      ROSTER_FILE,
-      JSON.stringify(
-        {
-          sessions: Array.isArray(next?.sessions) ? next.sessions : [],
-          mainBrain: next?.mainBrain ?? null,
-          updatedAt: new Date().toISOString(),
-        },
-        null,
-        2,
-      ),
-      'utf8',
+    const body = JSON.stringify(
+      {
+        sessions: Array.isArray(next?.sessions) ? next.sessions : [],
+        mainBrain: next?.mainBrain ?? null,
+        updatedAt: new Date().toISOString(),
+      },
+      null,
+      2,
     );
+    // 原子写：先写同目录临时文件，再 rename 覆盖。
+    // rename 在同一文件系统上是原子的——读者要么看到旧的完整内容，要么看到新的完整内容，
+    // 不会读到写了一半的 roster.json（历史上被写坏过一次，主脑配置因此丢过）。
+    const tmp = ROSTER_FILE + '.tmp-' + process.pid;
+    writeFileSync(tmp, body, 'utf8');
+    try {
+      renameSync(tmp, ROSTER_FILE);
+    } catch (e) {
+      // rename 失败时兜底：直接写，并清掉临时文件（不留残渣）
+      try {
+        unlinkSync(tmp);
+      } catch {}
+      writeFileSync(ROSTER_FILE, body, 'utf8');
+    }
     return true;
   } catch {
     return false;
@@ -169,12 +177,17 @@ const DRAINING = new Set();
 const DEAD = [];
 /** 队列项最多挂 30 分钟，挂太久当死了 */
 const QUEUE_TTL_MS = 30 * 60 * 1000;
+/** 常驻档案：桥亲手拉起、决定留着的探针 handle（sid -> handle）。
+ *  —— 下次 resident=false 时由桥自己放下；进程重启即清空（agent 也随进程没了）。 */
+const RESIDENT = new Map();
 /** 已投递档案：「真叫醒了」的硬证据（requestId + 前后 cursor） */
 const DELIVERED_FILE = join(ROSTER_DIR, 'delivered.jsonl');
 /** 死信档案：不设条数上限，被挤出内存的也在这里 —— 这是给发送方查的通知渠道 */
 const DEAD_FILE = join(ROSTER_DIR, 'dead.jsonl');
 /** 唤醒档案：tryWake 每次动别人都单独记一条，不混进投递账 */
 const WAKE_FILE = join(ROSTER_DIR, 'wake.jsonl');
+/** 中断档案：dispatch 没跑完就退出时，落一份「每个子代理跑到哪」，下次能捞 */
+const DISPATCH_ABORT_FILE = join(ROSTER_DIR, 'dispatch-abort.jsonl');
 /** 内存死信上限：启动回读和 bridge_list 都按这个数（文件本身不设限） */
 const DEAD_MEMORY_LIMIT = 50;
 /** dead.jsonl 当前总行数（启动回读一次 + 每次 append 增量维护） */
@@ -290,6 +303,25 @@ function recordDelivered({
     /* 记不上不算投失败 */
   }
 }
+/** 中断档案 —— 用户按停止时工具返回值送不出去，这块是唯一的痕迹。 */
+function recordDispatchAbort({ provider, timeoutMs, children }) {
+  try {
+    mkdirSync(ROSTER_DIR, { recursive: true });
+    appendFileSync(
+      DISPATCH_ABORT_FILE,
+      JSON.stringify({
+        at: new Date().toISOString(),
+        provider,
+        timeoutMs,
+        children,
+      }) + '\n',
+      'utf8',
+    );
+  } catch {
+    /* 记不上不算派活失败 */
+  }
+}
+
 function enqueueFor(sid, body, kind) {
   const id = `q-${++pendingSeq}`;
   const list = PENDING.get(sid) ?? [];
@@ -411,7 +443,7 @@ function normalizePresets(args, count) {
  * 用来比较两段话"像不像"——纯规则，不调模型，不花 token，不会卡。
  *
  * ⚠️ 只留汉字 / 字母 / 数字，**标点全部丢掉**。
- * 2026-11-18 实测：不去标点的话，「胃、」「、宵」这种标点 bigram 会混进交集，
+ * 2026-11-18 外部复核实测：不去标点的话，「胃、」「、宵」这种标点 bigram 会混进交集，
  * 等于标点在悄悄帮忙抬分。
  */
 function bigrams(text) {
@@ -434,12 +466,12 @@ function jaccard(a, b) {
 /**
  * 字面相似度看不见否定。
  *
- * 2026-11-18 实测：「今天暖胃」vs「今天不暖胃」的 Jaccard 是 0.40，
+ * 2026-11-18 外部复核实测：「今天暖」vs「今天不暖」的 Jaccard 是 0.40，
  * 越过阈值就会被并成「共识」——**而它们正好相反**。
  * 所以这里补一道粗筛：一句话带否定、另一句不带，就标出来让主脑自己看。
  * 不是理解语义，只是提醒「这组里有人说过『不』」。
  *
- * ⚠️ 但单字命中会误伤（第二轮实测）：
+ * ⚠️ 但单字命中会误伤（外部复核第二轮实测）：
  *   「这道菜不错」——「不错」其实是肯定
  *   「非常推荐」——「非常」不是否定
  *   「别人都说好」——「别人」不是否定
@@ -467,8 +499,21 @@ function hasNegation(text) {
   return NEGATION.test(stripFalseNegations(text));
 }
 
+/** 只取最后一句：结论常压在最后一句，长文正文里的「不」会把整体判据稀释掉 */
+function lastSentence(text) {
+  const t = String(text ?? '').replace(/\s+$/, '');
+  const parts = t.split(/[。！？!?；;\n]/).filter((s) => s.trim());
+  return parts.length ? parts[parts.length - 1] : t;
+}
+
 function negationDiffers(a, b) {
-  return hasNegation(a) !== hasNegation(b);
+  if (hasNegation(a) !== hasNegation(b)) return true;
+  // 2026-11-29 复核：原来只比「全篇有没有否定词」。中文长文几乎必然出现过「不」，
+  // 于是两边 hasNegation 都是 true，警告永不触发 —— 两段前缀相同、结论相反的回答
+  // 会被并成「共识」且不挂 ⚠（构造对实测：full=0.8806 会并组，neg 两边都 true）。
+  // 补一层：全篇都含否定词时，再看最后一句 —— 结论的「应当 / 不应当」在那里。
+  // 注意别取「结尾 80 字」，正文里的「不要」会落在同一个窗口里，等于没加。
+  return hasNegation(lastSentence(a)) !== hasNegation(lastSentence(b));
 }
 
 /* ────────────────────────────────────────────────────────────────
@@ -486,7 +531,7 @@ function negationDiffers(a, b) {
 const PLAN_STATUSES = ['todo', 'doing', 'blocked', 'done'];
 /**
  * owner 必须带类型。
- * v0.7 复核 D 条：owner 若是无类型字符串，将来真要投递时
+ * 外部复核 v0.7 复核 D 条：owner 若是无类型字符串，将来真要投递时
  * 代码分不清那是会话 id、子代理名还是 preset 名，容易叫错对象。
  */
 const OWNER_KINDS = ['session', 'subagent', 'preset', 'human'];
@@ -853,7 +898,7 @@ export function apply(ctx, config = {}) {
           const wakeErr = await tryWake(sid, ac.signal);
           if (wakeErr) {
             const q = enqueueFor(sid, text, 'send');
-            later(() => {
+            setTimeout(() => {
               void drainQueue(sid);
             }, 2000);
             return {
@@ -866,7 +911,7 @@ export function apply(ctx, config = {}) {
             state0 = await sc.state({ sessionId: sid }, ac.signal);
           } catch (e1) {
             const q = enqueueFor(sid, text, 'send');
-            later(() => {
+            setTimeout(() => {
               void drainQueue(sid);
             }, 2000); // 唤醒后仍读不到：也自己摸一次，别只等 idle 事件干耗到 TTL
             return {
@@ -880,7 +925,7 @@ export function apply(ctx, config = {}) {
           // 不丢：进队列，等它闲下来自动投（agent/status → idle 时推出去）
           const q = enqueueFor(sid, text, 'send');
           // 漏事件兜底：万一 idle 事件没来，自己先摸一次
-          later(() => {
+          setTimeout(() => {
             void drainQueue(sid);
           }, 2000);
           return {
@@ -923,7 +968,7 @@ export function apply(ctx, config = {}) {
             cursorBefore: before,
             preview: `[失败] ${String(e?.message ?? e).slice(0, 120)}`,
           });
-          later(() => {
+          setTimeout(() => {
             void drainQueue(sid);
           }, 2000);
           return {
@@ -1138,6 +1183,8 @@ export function apply(ctx, config = {}) {
         const signal = exec?.signal ?? new AbortController().signal;
         /** 已经起来的，无论走哪条路都要收掉 */
         const started = [];
+        /** 正常跑完才置 true —— finally 靠它判断「要不要落中断账」 */
+        let done = false;
 
         try {
           for (let i = 0; i < tasks.length; i += 1) {
@@ -1181,8 +1228,75 @@ export function apply(ctx, config = {}) {
               lines.push(`[${i + 1}] ${who}${label}${tag} 失败：${s.reason?.message ?? String(s.reason)}`);
             }
           });
+          done = true;
+          return { summary: lines.join('\n') };
+        } catch (err) {
+          // 中断或超时：别只把错抛出去 —— 每个子代理做到哪一步，捞回来写进返回里。
+          // 用户按停止时内核可能直接收掉工具调用（这条返回就送不出去了），
+          // 但只要送得出去，就让人看见「它跑到哪、产物可能已经落盘」。
+          const lines = [`分派 ${started.length} 个 → ${provider}（**没跑完**）`];
+          lines.push(`  ✗ ${err?.message ?? String(err)}`);
+          if (err?.name === 'AbortError' || signal?.aborted) {
+            lines.push('  · 触发源：外部中止（用户按停止 / 上层 abort）');
+          }
+          const sc = ctx.get('sessionController');
+          for (let i = 0; i < started.length; i += 1) {
+            const sid = started[i]?.childId;
+            if (!sid) {
+              lines.push(`  [${i + 1}] 没拿到 childId（可能没起成）`);
+              continue;
+            }
+            let st = null;
+            try {
+              if (sc) st = await sc.state({ sessionId: sid }, new AbortController().signal);
+            } catch {
+              /* 状态读不到就报未知，不在这里再抛 */
+            }
+            let lastText = '';
+            try {
+              const surface = await ctx.sessionQuery.readSurface(sid);
+              const evs = (surface?.events ?? []).filter((e) => e?.type === 'assistant/message');
+              const blocks = evs[evs.length - 1]?.data?.message?.content;
+              if (Array.isArray(blocks)) {
+                lastText = blocks
+                  .filter((b) => b?.type === 'text' && typeof b.text === 'string' && b.text.trim())
+                  .map((b) => b.text.trim())
+                  .join(' ');
+              }
+            } catch {
+              /* 会话表读不到就算了 */
+            }
+            lines.push(
+              `  [${i + 1}] session=${sid} cursor=${st?.cursor ?? '?'} running=${st?.running ?? '?'}` +
+                (lastText ? `\n      最后一句：「${clip(lastText, 140)}」` : ''),
+            );
+          }
+          lines.push('  → 子代理的产物可能已经落盘（它自己写的报告/文件）；用 bridge_read 或直接看文件。');
           return { summary: lines.join('\n') };
         } finally {
+          // 中断时工具返回值可能送不出去（用户按停止），这里再落一份账 —— 下次能捞。
+          if (!done) {
+            const snap = [];
+            const stateSvc = ctx.get('sessionController');
+            for (let i = 0; i < started.length; i += 1) {
+              const sid = started[i]?.childId;
+              if (!sid) {
+                snap.push({ index: i + 1, childId: null, cursor: null });
+                continue;
+              }
+              let cursor = null;
+              try {
+                if (stateSvc) {
+                  const st = await stateSvc.state({ sessionId: sid }, new AbortController().signal);
+                  cursor = typeof st?.cursor === 'number' ? st.cursor : null;
+                }
+              } catch {
+                /* 读不到就叫 null，不在这里抛 */
+              }
+              snap.push({ index: i + 1, childId: sid, cursor });
+            }
+            recordDispatchAbort({ provider, timeoutMs, children: snap });
+          }
           // 成功、失败、超时、抛出——都要把起过的收干净
           for (const run of started) {
             try {
@@ -1339,7 +1453,7 @@ export function apply(ctx, config = {}) {
               preview: `[失败] ${String(e?.message ?? e).slice(0, 120)}`,
             });
             delivered = `同树投递失败（${String(e?.message ?? e).slice(0, 80)}），已降级入队 ${q.id}`;
-            later(() => {
+            setTimeout(() => {
               void drainQueue(toId);
             }, 2000);
           }
@@ -1367,7 +1481,7 @@ export function apply(ctx, config = {}) {
             const wakeErr = await tryWake(toId, signal);
             if (wakeErr) {
               const q = enqueueFor(toId, body, 'relay');
-              later(() => {
+              setTimeout(() => {
                 void drainQueue(toId);
               }, 2000);
               return {
@@ -1381,7 +1495,7 @@ export function apply(ctx, config = {}) {
               st = await sc.state({ sessionId: toId }, signal);
             } catch (e1) {
               const q1 = enqueueFor(toId, body, 'relay');
-              later(() => {
+              setTimeout(() => {
                 void drainQueue(toId);
               }, 2000);
               return {
@@ -1394,7 +1508,7 @@ export function apply(ctx, config = {}) {
           if (st?.running) {
             // 不丢：这条 relay 进队列，等它闲下来再投
             const q = enqueueFor(toId, body, 'relay');
-            later(() => {
+            setTimeout(() => {
               void drainQueue(toId);
             }, 2000); // 漏事件兜底
             return {
@@ -1436,7 +1550,7 @@ export function apply(ctx, config = {}) {
               cursorBefore: typeof st?.cursor === 'number' ? st.cursor : null,
               preview: `[失败] ${String(e?.message ?? e).slice(0, 120)}`,
             });
-            later(() => {
+            setTimeout(() => {
               void drainQueue(toId);
             }, 2000);
             delivered = `投递失败（${String(e?.message ?? e).slice(0, 80)}），已入队 ${q.id}`;
@@ -1505,10 +1619,18 @@ export function apply(ctx, config = {}) {
       output: { schema: SUMMARY_SCHEMA, render: renderSummary },
       isConcurrencySafe: () => true,
       async execute(args) {
-        const ids = (Array.isArray(args?.sessions) ? args.sessions : [])
+        const rawIds = (Array.isArray(args?.sessions) ? args.sessions : [])
           .map((s) => String(s ?? '').trim())
           .filter(Boolean);
-        if (ids.length < 2) throw new Error('至少要给两个会话 id');
+        // 同一个 id 传两遍，会拿它跟自己比（Jaccard=1），凭空造出一条「2 份共识」——
+        // 2026-11-28 审计实测确认过这条输出。去重，并把去重记进结果里。
+        const ids = [...new Set(rawIds)];
+        const dupCount = rawIds.length - ids.length;
+        if (ids.length < 2) {
+          throw new Error(
+            `至少要给两个**不同**的会话 id（收到 ${rawIds.length} 个，去重后 ${ids.length} 个）`,
+          );
+        }
         if (ids.length > 9) throw new Error('最多 9 个会话');
 
         const rawMax = Number(args?.max_chars);
@@ -1527,24 +1649,53 @@ export function apply(ctx, config = {}) {
         } catch { /* 退回短 id */ }
 
         const answers = [];
+        // 读不到的会话（已删除 / 不可投）记成「缺席」，不让它把整份汇总拖死。
+        // DISCUSS 协议里缺席是正常结局，主脑要的正是「谁没交卷」。
+        const unreadable = [];
         for (const id of ids) {
-          const surface = await ctx.sessionQuery.readSurface(id);
+          let surface;
+          try {
+            surface = await ctx.sessionQuery.readSurface(id);
+          } catch (e) {
+            unreadable.push({ id, reason: String(e?.message ?? e).slice(0, 80) });
+            answers.push({ id, title: titles.get(id) || '', text: '', chars: 0 });
+            continue;
+          }
           const turns = (surface?.events ?? [])
             .map(eventToTurn)
             .filter((t) => t && t.text && t.role === 'assistant');
           const last = turns[turns.length - 1];
-          answers.push({ id, title: titles.get(id) || '', text: last ? clip(last.text, maxChars) : '' });
+          // chars 记原文长度（去掉连续空白后的真实字数），不是截断后的长度——
+          // 否则 max_chars=100 时 300 字的回答会被报成「100 字」，读的人以为它就这么短。
+          const raw = String(last?.text ?? '').replace(/\s+/g, ' ').trim();
+          answers.push({
+            id,
+            title: titles.get(id) || '',
+            // full 只用于比对，text 只用于显示。
+            // 2026-11-28 审计实测：拿截断后的 text 去比，「前缀相同、结论相反」的两份长回答
+            // Jaccard 会从 0.947 变成 1.000；而且结论那句（带「不」）在 200 字外被切掉，
+            // 否定词兜底也一起失效——于是它们被当成完全一致的「共识」。比对一律用 full。
+            full: raw,
+            text: raw ? clip(raw, maxChars) : '',
+            chars: raw.length,
+          });
         }
 
         const usable = answers.filter((a) => a.text);
-        if (usable.length < 2) throw new Error('有回答的会话不足两个，没法比');
+        if (usable.length < 2) {
+          const missing = unreadable.length
+            ? `（读不到：${unreadable.map((u) => `${shortId(u.id)}：${u.reason}`).join('、')}）`
+            : '';
+          throw new Error(`有回答的会话不足两个，没法比${missing}`);
+        }
 
         // 贪心分组：和组里任意一份够像，就并进那一组
+        // ⚠ 判「像」用 full（全文），不用 text（截断后）——见上面 answers.push 处的实测。
         const groups = [];
         for (const a of usable) {
           let placed = false;
           for (const g of groups) {
-            if (g.some((m) => jaccard(m.text, a.text) >= threshold)) {
+            if (g.some((m) => jaccard(m.full, a.full) >= threshold)) {
               g.push(a);
               placed = true;
               break;
@@ -1554,12 +1705,13 @@ export function apply(ctx, config = {}) {
         }
 
         /** 组里只要出现「有人说『不』、有人没说」，就标出来交给主脑复核 */
-        const risky = (g) => g.some((m, i) => g.slice(i + 1).some((n) => negationDiffers(m.text, n.text)));
+        const risky = (g) => g.some((m, i) => g.slice(i + 1).some((n) => negationDiffers(m.full, n.full)));
 
         const lines = [`共 ${usable.length} 份（相似度阈值 ${threshold}）：`];
+        if (dupCount > 0) lines.push(`（去掉了 ${dupCount} 个重复 id）`);
         // 开头只报清单，正文留给下面的共识/分歧。
         // 不然全分歧时同一段话会重复列两遍，白烧 token —— 跟「别把主脑撑爆」正好相反。
-        usable.forEach((a, i) => lines.push(`${i + 1}. ${labelOf(a)}（${a.text.length} 字）`));
+        usable.forEach((a, i) => lines.push(`${i + 1}. ${labelOf(a)}（${a.chars} 字）`));
 
         const shared = groups.filter((g) => g.length >= 2);
         const alone = groups.filter((g) => g.length === 1);
@@ -1567,19 +1719,39 @@ export function apply(ctx, config = {}) {
         if (shared.length) {
           lines.push('', '共识（说法相近的）：');
           shared.forEach((g) => {
-            const warn = risky(g) ? '  ⚠ 组内否定词不一致，可能其实是相反意见，请复核' : '';
-            lines.push(`· ${g.length} 份 ${g.map(labelOf).join(' / ')}：${clip(g[0].text, maxChars)}${warn}`);
+            const isRisky = risky(g);
+            const warn = isRisky ? '  ⚠ 组内否定词不一致，可能其实是相反意见，请复核' : '';
+            lines.push(`· ${g.length} 份 ${g.map(labelOf).join(' / ')}：${clip(g[0].full, maxChars)}${warn}`);
+            // 2026-11-28 审计：⚠ 只喊一声没用——分歧常常压在「结论」那句，而正文被
+            // max_chars 截掉了，读的人看不见到底哪里相反。
+            // 2026-11-29 复核：只在 risky 时补结尾不够——「两边都有『不』」的漏报会连
+            // 结尾一起吞掉（正文只剩相同的前缀）。所以**共识组一律**给每份的结尾一句：
+            // 结尾 60 字比 ⚠ 更可靠，而且不需要先判定 risky 才生效。
+            if (g.length >= 2) {
+              g.forEach((m) => lines.push(`    · ${labelOf(m)} 结尾：…${String(m.full).slice(-60)}`));
+            }
           });
         }
         if (alone.length) {
           lines.push('', '分歧（各自独立）：');
           alone.forEach((g) => {
-            lines.push(`· ${labelOf(g[0])}：${g[0].text}`);
+            const m = g[0];
+            lines.push(`· ${labelOf(m)}：${m.text}`);
+            // 2026-11-29 砚儿复核：结尾 60 字只补给了共识组 —— 分歧组同样会被 max_chars
+            // 截掉结论，同一个坑在两处。截断过就补结尾。
+            if (String(m.full).length > maxChars) {
+              lines.push(`    · ${labelOf(m)} 结尾：…${String(m.full).slice(-60)}`);
+            }
           });
         }
 
         const skipped = answers.length - usable.length;
-        if (skipped > 0) lines.push('', `（${skipped} 个会话没有回答，已跳过）`);
+        if (skipped > 0) {
+          const why = unreadable.length
+            ? `；读不到：${unreadable.map((u) => `${shortId(u.id)}（${u.reason}）`).join('、')}`
+            : '';
+          lines.push('', `（${skipped} 个会话没有回答，已跳过${why}）`);
+        }
 
         return { summary: lines.join('\n') };
       },
@@ -1597,7 +1769,8 @@ export function apply(ctx, config = {}) {
         'remove: delete a task — refused while another task still depends on it.',
         'dump: print the whole board as JSON. restore: rebuild it from that JSON — it refuses unless the board is empty.',
         'It only records who owns what and how far it got; it never dispatches anything by itself.',
-        'The board lives in memory and is cleared when DSH restarts — dump before restarting, restore after.',
+        'It is a SCRATCHPAD: memory only, cleared when DSH restarts (dump before restarting, restore after).',
+        'For work that should actually run, use the driver plugin (dsh-shiori-driver, today.json) — that is the only real task board. Never write the same task to both.',
       ].join(' '),
       parameters: {
         type: 'object',
@@ -1707,7 +1880,7 @@ export function apply(ctx, config = {}) {
           if (!item) throw new Error(`没有 ${id} 这个任务`);
 
           // ⚠️ 先全部校验，一个不过就一个都不改。
-          // v0.7.1 复核抓到的「报错了却已经改了一半」就是原来的写法：
+          // 外部复核 v0.7.1 复核抓到的「报错了却已经改了一半」就是原来的写法：
           // status / owner / note / task 先落盘了，最后才查 deps 成环，一抛错，前面全白改。
           let nextStatus = item.status;
           let nextOwner = item.owner;
@@ -1807,7 +1980,7 @@ export function apply(ctx, config = {}) {
         if (action === 'remove') {
           const id = String(args?.id ?? '').trim();
           if (!PLANS.has(id)) throw new Error(`没有 ${id} 这个任务`);
-          // v0.7 复核 A3：删掉还在被依赖的任务，依赖方会永久卡死且一声不吭。
+          // 外部复核 v0.7 复核 A3：删掉还在被依赖的任务，依赖方会永久卡死且一声不吭。
           // 宁愿拒绝，也不留一个看不见的死结。
           const dependents = [...PLANS.values()].filter((r) => r.deps.includes(id));
           if (dependents.length) {
@@ -1957,7 +2130,7 @@ export function apply(ctx, config = {}) {
         for (const r of rows) counts[r.status] = (counts[r.status] ?? 0) + 1;
         lines.push('', `统计：${Object.entries(counts).map(([k, v]) => `${k}=${v}`).join('  ')}`);
 
-        // ready 分三段（v0.7 复核 B）：
+        // ready 分三段（外部复核 v0.7 复核 B）：
         // 「依赖失效」和「依赖没做完」是两件事，以前都算成「没完成」，会让任务永久卡死还不吭声。
         const ready = [];
         const broken = [];
@@ -2028,7 +2201,7 @@ export function apply(ctx, config = {}) {
 
         const ac = new AbortController();
         let aborted = false;
-        const timer = later(() => {
+        const timer = setTimeout(() => {
           aborted = true;
           ac.abort(new Error('bridge_wake 超过 30 秒'));
         }, 30000);
@@ -2165,10 +2338,12 @@ export function apply(ctx, config = {}) {
     //   · agentLoop 只有 create/createAgent/resume，没有投话入口
     //   · sessionController 才是正门：prompt / wait / cancel / state
     //   · sessionController 是 Remote 服务 —— 不进 inject，用 ctx.get
+    // ⚠️ 2026-11-28 审计：这两个 register 原先**没进 disposers**，插件重载时
+    //    （ctx.effect 重跑）旧工具注销不掉，会留下幽灵工具。补上。
     disposers.push(ctx.tools.register({
       name: 'bridge_probe_turn',
       description:
-        '在探针槽位上投一句话，看它会不会自己跑一轮。槽位固定且可配置（probeSlots），同一个槽位反复复用，不再每次凭空新建。⚠️ 写操作：槽位会话会留在磁盘上（清不掉），但总数封顶在槽位数。',
+        '在探针槽位上投一句话，看它会不会自己跑一轮。槽位固定且可配置（probeSlots），同一个槽位反复复用，不再每次凭空新建。resident=true 时跑完保留 agent（常驻，下次直接投，省一次 resume）；默认 false = 跑完放下。⚠️ 写操作：槽位会话会留在磁盘上（清不掉），但总数封顶在槽位数。',
       parameters: {
         type: 'object',
         properties: {
@@ -2179,6 +2354,11 @@ export function apply(ctx, config = {}) {
           timeout_ms: {
             type: 'number',
             description: '等它到 idle 的上限，默认 60000，夹 10000–180000。',
+          },
+          resident: {
+            type: 'boolean',
+            description:
+              '常驻：跑完不 dispose，agent 留在内存里，下次投这个槽位直接用它（省一次 resume）。默认 false = 跑完放下。要放下常驻，下一次传 resident=false 即可。',
           },
         },
         additionalProperties: false,
@@ -2201,25 +2381,42 @@ export function apply(ctx, config = {}) {
         const timeoutMs = Number.isFinite(rawTimeout)
           ? Math.min(180000, Math.max(10000, Math.round(rawTimeout)))
           : 60000;
+        /** 常驻：true = 跑完不 dispose，留着下次直接投 */
+        const resident = args?.resident === true;
 
         const rand = Math.random().toString(36).slice(2, 8);
-        // 槽位复用：优先挑一个当前不 live 的槽位；全在跑就用第一个。
+        // 槽位复用：常驻槽位优先（省一次 resume）；其次不 live 的；全在跑就用第一个。
         let liveIds;
         try {
           liveIds = new Set(ctx.sessions.list().map((s) => s.id));
         } catch {
           liveIds = new Set();
         }
-        const target = probeSlots.find((id) => !liveIds.has(id)) ?? probeSlots[0];
+        const residentSlot = probeSlots.find((id) => RESIDENT.has(id));
+        const target =
+          residentSlot ?? probeSlots.find((id) => !liveIds.has(id)) ?? probeSlots[0];
+
+        // ⓪ 这次不要常驻、却还留着上次的 handle → 先放下（桥只放自己拉起的）
+        const notice = [];
+        if (!resident && RESIDENT.has(target)) {
+          const kept = RESIDENT.get(target);
+          RESIDENT.delete(target);
+          try {
+            await kept?.dispose?.();
+            notice.push(`  ⓪ 放下上一次的常驻 agent（${target}）`);
+          } catch (err) {
+            notice.push(`  ⓪ 放下上一次的常驻失败：${err?.message ?? err}`);
+          }
+        }
 
         const ac = new AbortController();
         let aborted = false;
-        const timer = later(() => {
+        const timer = setTimeout(() => {
           aborted = true;
           ac.abort(new Error('bridge_probe_turn 外层超时'));
         }, timeoutMs + 30000);
 
-        const lines = [];
+        const lines = [...notice];
         let handle;
         let beforeCursor = -1;
 
@@ -2228,8 +2425,7 @@ export function apply(ctx, config = {}) {
           //    ⚠️ meta.cwd 必须给：不给的话这条 session 在 workspace 维度上是「无主」的，
           //    sessionController 会直接判 session not found —— v0.8.6 第一跑就死在这。
           const wdSvc = ctx.get('workingDirectory');
-          const cwd =
-            wdSvc?.defaultDirectory ?? os.homedir();
+          const cwd = wdSvc?.defaultDirectory ?? process.cwd();
           const presetsSvc = ctx.get('agentPresets');
           const modelSvc = ctx.get('agentDefaultModel');
 
@@ -2251,7 +2447,35 @@ export function apply(ctx, config = {}) {
           );
           if (existing.has(target)) {
             lines.push(`目标：探针槽位 ${target}（复用已有会话，不新建）`);
-            lines.push('  ① 跳过 create：这个槽位已经在磁盘上，直接往里投');
+            // ⚠️ 磁盘上有 ≠ 活着。2026-11-29 实测：只往队列投、不 resume，
+            //    turn 会立刻以 blocked 结束，表现成「投了没回、idle 但没新记录」。
+            if (agentsSvc.get(target)) {
+              lines.push('  ① 复用：槽位已有活 agent，直接投');
+            } else {
+              if (!presetsSvc) throw new Error('没有 agentPresets，不能挂 preset（fail closed）');
+              let presetId = null;
+              try {
+                presetId =
+                  (await ctx.sessionQuery.inspectSession(target, (s) => s.header))?.agentPreset ??
+                  null;
+              } catch {
+                /* 读不到就用默认 preset，别为此不跑 */
+              }
+              lines.push(
+                `  ① 复用：槽位没有活 agent → 先 resume（preset=${presetId ? `「${presetId}」` : '默认'}）`,
+              );
+              handle = await agentsSvc.resume({
+                resumeSessionId: target,
+                signal: ac.signal,
+                setup: async (agentCtx) => {
+                  if (presetId) await presetsSvc.mount(agentCtx, presetId);
+                  else await presetsSvc.mount(agentCtx);
+                },
+              });
+              lines.push(
+                `  · resume 拿到 handle（agent=${handle?.agent?.id ?? '?'}）  live=${agentsSvc.get(target) ? '是' : '否'}`,
+              );
+            }
           } else {
             handle = await agentsSvc.create({
               sessionId: target,
@@ -2364,28 +2588,44 @@ export function apply(ctx, config = {}) {
           if (aborted) lines.push('  （外层超时触发的 abort）');
         } finally {
           clearTimeout(timer);
-          // 永远 dispose：探针不留下活 agent
           if (handle) {
-            try {
-              await handle.dispose();
-              lines.push('  ⑥ dispose：已放下');
-            } catch (err) {
-              lines.push(`  ⑥ dispose 失败：${err?.message ?? err}`);
+            if (resident) {
+              // 常驻：不 dispose，记进档案 —— 下次 resident=false 时由桥自己放下
+              const stale = RESIDENT.get(target);
+              if (stale && stale !== handle) {
+                // 档案里那条是更早的 handle（对应 agent 已被外部放下）—— 先收掉，别泄漏
+                try {
+                  await stale.dispose?.();
+                } catch {
+                  /* 早就死了，收不掉不算错 */
+                }
+              }
+              RESIDENT.set(target, handle);
+              lines.push('  ⑥ 常驻：**不 dispose**（agent 留在内存里，下次投这个槽位直接用它）');
+              lines.push('  · 要放下：下一次传 resident=false 再投一次');
+            } else {
+              try {
+                await handle.dispose();
+                lines.push('  ⑥ dispose：已放下');
+              } catch (err) {
+                lines.push(`  ⑥ dispose 失败：${err?.message ?? err}`);
+              }
             }
           }
           const stillLive = agentsSvc.get(target);
           if (!stillLive) {
             lines.push('  ⑦ 回读 live：不在（对）');
+          } else if (resident) {
+            lines.push('  ⑦ 回读 live：在（常驻，符合预期）');
           } else if (handle) {
-            // 新建路径却没清干净 —— 这才是真问题，摆出来查
+            // dispose 了却还在 —— 这才是真问题，摆出来查
             lines.push(
               `  ⑦ 回读 live：**⚠ handle 已 dispose 但 agent 还在**  ` +
                 `handle.agent.id=${handle?.agent?.id ?? '?'}  agents.get(target).id=${stillLive?.id ?? '?'}`,
             );
           } else {
-            // 复用路径：没有 handle 可 dispose（Agent 接口只有 id，没有 dispose）。
-            // 会话留在内存里是预期行为 —— 槽位封顶，最多 N 个；下次还投这个槽位，不浪费。
-            lines.push('  ⑦ 复用槽位：会话仍 live —— 预期内（复用不 dispose，下次还是它）');
+            // 不是这次拉起的 agent（Agent 接口没有 dispose）—— 桥不碰别人的
+            lines.push('  ⑦ 槽位本来就有活 agent —— 不是这次拉起的，桥不碰它');
           }
           lines.push(
             '  ⚠️ 这是写操作：探针留下一条非空 bridge-probe-* 会话，SessionPersistence 没有 delete，清不掉。',
@@ -2524,7 +2764,7 @@ export function apply(ctx, config = {}) {
         const lines = [`目标：${target}`, `任务：「${task}」`];
         const ac = new AbortController();
         let aborted = false;
-        const timer = later(() => {
+        const timer = setTimeout(() => {
           aborted = true;
           ac.abort(new Error('bridge_plan_run 外层超时'));
         }, timeoutMs + 30000);
@@ -2842,7 +3082,7 @@ export function apply(ctx, config = {}) {
           if (item.attempts < 3) {
             requeueFront(sid, item);
             // 漏事件兜底：挂个短定时器重试，不干等下一个 idle
-            later(() => {
+            setTimeout(() => {
               void drainQueue(sid);
             }, 2000);
           } else {

@@ -1,101 +1,83 @@
 # 汐儿的桥 · dsh-shiori-bridge
 
-跨会话的**桥**：让一个会话看得见别的会话在聊什么，也能把话递过去、把活分出去、
-把几件事排成一块板。
+版本 0.9.1 · MIT
 
-> 中文名「汐儿的桥」是这个插件的署名。它做的是**编排**，不是替代你自己判断——
-> 桥只认 session id，不校验「谁有资格发话」，发什么由使用者自己负责。
+跨会话的桥：让一个会话看见同一 DSH 里其它会话在聊什么，把活分给多个子代理并行做完，再把结果收回来。
 
-## 装之前
+## 它能做什么
 
-- **DSH** `>=0.2.1-rc.2`（见 `dsh.compatibility`）
-- **Node** `>=20`
-- **Windows / macOS / Linux 都能跑**：不调用任何平台 API，路径全部走 `path.join`，
-  数据目录在 `~/.dsh/shiori-bridge`（可用环境变量 `DSH_HOME` 改根目录）。
-- 不需要 Python、不需要 ffmpeg、不需要任何外部程序。
+- 列出最近会话的标题、是否在跑、开始了多久，先判断「这件事有没有已经存在的讨论」。
+- 读某个会话最近几轮对话，返回有界摘录，不把整份日志灌进上下文。
+- 把任务并行分给 1–5 个子代理：`tasks` 各领一条不同任务，或 `task` + `count` 问同一件事多遍。
+- 让两个子会话互相听见：把 A 的最新回答原样转给 B，可等 B 回话。
+- 把多个会话的最新回答压成一份「一致 / 分歧」对照块，只用字符 bigram 相似度，不调模型。
+- 维护一个内存项目板，记录谁负责哪件事、卡在哪个依赖；也能把已关闭的旧会话叫起来补做一件事。
+- 在左侧栏提供一个面板，显示会话与主脑名单；数据来自 Host 的 `/__bridge/panel`，缓存 30 秒。
+
+### 工具
+
+| 工具 | 做什么 |
+| --- | --- |
+| `bridge_list` | 列出最近会话：标题、是否活跃、开始多久前（条数由 `maxSessions` 控制） |
+| `bridge_read` | 读某个会话最近几轮用户/助手消息，按 `max_chars` 截断 |
+| `bridge_presets` | 列出 `bridge_dispatch` 可用的 agent 预设名 |
+| `bridge_send` | 给一个空闲会话递一句话并等它回复；忙的会话直接拒绝，不打断 |
+| `bridge_relay` | 把 A 的最新回答转给 B，附带一句说明；可传 `wait_ms` 等 B 的新回答 |
+| `bridge_rename` | 按话题给会话改名，标题固定为用户命名，自动命名不再覆盖 |
+| `bridge_dispatch` | 并行派 1–5 个子代理，收齐每条结果与子代理状态 |
+| `bridge_synthesis` | 把 2–9 个会话的最新回答压成对照块：共同点、分歧点、相似度 |
+| `bridge_plan` | 项目板：`add` / `update` / `list` / `remove` / `dump` / `restore` |
+| `bridge_plan_run` | 恢复一个已关闭会话，投一件任务并等它做到 idle（设计验证用） |
+| `bridge_roster` | 主脑名单：`list` / `add` / `remove` / `clear` / `main` / `main-set` |
+| `bridge_wake` | 探测已关闭会话能否恢复：无参时新建一次性探针会话；带 `session_id` 时恢复目标 |
+| `bridge_probe_turn` | 在固定探针槽位投一句话，看它会不会自己跑一轮；`resident=true` 保留 agent |
+
+## 装之前要知道
+
+- 只对**同一个 DSH 进程里的会话**生效：不跨工作区，不做远程投递，不碰别的机器。
+- 写操作会改动目标会话：`bridge_send` / `bridge_relay` / `bridge_plan_run` / `bridge_probe_turn` 会追加 user 消息，`bridge_wake` / `bridge_plan_run` 会改会话文件的 mtime。不需要时别对着正在用的会话调。
+- 忙态保护：`bridge_send` 只接受 `running=false` 的目标，忙会话会被拒绝而不是排队打断。
+- `bridge_plan` 是**内存草稿板**，DSH 重启即清空；要留就先用 `dump` 导出，重启后用 `restore` 装回去。
+- `bridge_probe_turn` 的槽位会话会留在磁盘上，数量由 `probeSlots` 封顶；这是探针机制本身，不是残留 bug。
+- 账本落在 `~/.dsh/shiori-bridge/`：`delivered.jsonl`（成功投递）、`dead.jsonl`（投不下去的死信）、`wake.jsonl`（冷唤醒）。排障先看这三本账；可用环境变量 `DSH_BRIDGE_DIR` 改目录。
+- 客户端面板由 `client.js` 提供，装完重启 DSH 后出现在界面里；插件自身不需要额外端口。
+
+## 和谁一起用
+
+| 插件 | 为什么 |
+| --- | --- |
+| `dsh-shiori-driver` | driver 把任务派给工人会话后，用 `bridge_list` / `bridge_read` 能看到工人做到哪一步，不必等 driver 下一次收卷才知道 |
+| `dsh-shiori-shore` | shore 的「新消息唤醒」会往指定会话投一条摘要；被叫醒的会话可以用 `bridge_read` 回看上下文，再用 shore 的收件箱工具处理 |
+| `dsh-cortex-memory` | 用 `bridge_synthesis` 把多个会话的结论压成对照块后，再决定哪几条值得 `cortex_write` 成长期记忆；桥只做对照，不替你判断该记什么 |
+
+## 需要额外装的软件
+
+不需要。插件随 DSH 运行，只依赖 DSH 自带的 Node.js 运行时（Node ≥ 20），不调用外部程序、不联网。
 
 ## 安装
 
+### 一键包（Windows）
+
+1. 解压压缩包到任意目录；
+2. 双击 `install.cmd`；
+3. 想先看它要做什么，就在 PowerShell 里跑 `.\install.ps1 -DryRun`（不会改任何东西）。
+
+脚本会找 `dsh` 命令、校验 SHA256、备份 profile 的 `package.json`，再装进 `desktop` profile。装完**重启 DSH** 生效。
+
+### npm
+
 ```powershell
-# npm
-dsh plugin --profile desktop add dsh-shiori-bridge
-
-# 或直接装 GitHub 仓库
-dsh plugin --profile desktop add github:Lh1314-China/dsh-shiori-bridge
+dsh plugin --profile desktop add dsh-shiori-bridge@0.9.1
 ```
 
-装完**重启 DSH**（app 只在启动时读 profile）。
+## 卸载
 
-## 13 个工具
-
-### 看
-| 工具 | 做什么 |
-|---|---|
-| `bridge_list` | 列出最近的会话：标题、醒着还是睡着、多久前开始 |
-| `bridge_read` | 读某个会话最近几段对话（有截断，不是全量日志） |
-| `bridge_rename` | 按话题给会话改名（不会被自动命名覆盖） |
-| `bridge_presets` | 看有哪些 agent preset 可以分派给子代理 |
-
-### 递
-| 工具 | 做什么 |
-|---|---|
-| `bridge_send` | 给一个**空闲**会话投一句话，等它回 |
-| `bridge_relay` | 把 A 的最新回答转给 B，再把 B 的回答带回来（多轮对话由调用方决定轮数） |
-| `bridge_wake` | 探测一个已关闭的会话能不能被叫醒（不投消息，只验证 resume 路径） |
-| `bridge_probe_turn` | 往探针槽位投一句话，看它会不会自己跑一轮 |
-| `bridge_plan_run` | 把一个已关闭的旧会话叫起来交给它一件事（写操作，谨慎用） |
-
-### 派
-| 工具 | 做什么 |
-|---|---|
-| `bridge_dispatch` | 把任务并行分派给 1–5 个子代理，收齐每条结果 |
-| `bridge_synthesis` | 把几个会话的最新回答揉成一段结构化摘要（相同点/分歧） |
-
-### 编排
-| 工具 | 做什么 |
-|---|---|
-| `bridge_plan` | 一块内存项目板：加任务、标依赖、认领、完成 |
-| `bridge_roster` | 管理「主脑名单」：哪些会话归这个主脑调用（按 session id 存） |
-
-## 配置
-
-`cordis.patch.yml` 里的 `config`：
-
-```yaml
-maxSessions: 9      # bridge_list 一次最多列几个
-defaultRead: 6      # bridge_read 默认回看几条
-# 探针槽位：默认 3 个（bridge-probe-1..3，最多 9 个）。也可以直接给名字：
-# probeSlots: [bridge-probe-1, bridge-probe-2]
-# probeCount: 3
+```powershell
+dsh plugin --profile desktop remove dsh-shiori-bridge
 ```
 
-## 数据与隐私
-
-桥只在自己的数据目录里写东西，位置固定在：
-
-```text
-~/.dsh/shiori-bridge/
-  roster.json        主脑名单
-  delivered.jsonl    投递记录（含 120 字正文预览）
-  dead.jsonl         失败/死信
-  wake.jsonl         唤醒记录（含 cwd）
-```
-
-- 这些都是**本机文件**，不会上传。
-- 记录里有对话正文预览和目录路径——介意的话，定期清理这个目录即可（删了只是丢记录）。
-- 桥有一个本机 HTTP 面板端点 `/__bridge/panel`（用于左侧栏面板），**没有鉴权**：
-  同一台机器上的其它进程可以读它。只在本机用，不要把这个端口暴露到局域网。
-- 桥不代替你登录、不读凭据、不发网络请求。
-
-## 已知限制
-
-- **单文件 3000 行**：逻辑集中在 `index.js`，没有拆包；改动时建议先读结构再动手。
-- **测试很少**：目前只有一个冒烟测试（导出检查）；复杂行为靠真机验证。
-- **roster 写入不是原子的**（`writeFileSync` 全量覆盖），断电可能截断；重要名单建议备份。
-- **jsonl 不轮转**：长期高频使用会让 `delivered.jsonl` 变大，需要手动清理。
-- **桥不校验发件人**：任何拿到 session id 的会话都能 `bridge_send` / `bridge_relay`；
-  「主脑 / 参与者 / 收卷人」是约定，不是代码约束。
+数据目录 `~/.dsh/shiori-bridge/` 可保留；删掉只会丢账本与主脑名单。
 
 ## 许可
 
-MIT，见 [LICENSE](./LICENSE)。
+MIT © 2026 Lh1314-China

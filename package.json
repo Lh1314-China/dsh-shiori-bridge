@@ -1,7 +1,7 @@
 {
   "name": "dsh-shiori-bridge",
-  "version": "0.9.0",
-  "description": "Bridge across DeepSeek Harness sessions: list, read, relay, dispatch to subagents, and run a small project board — an orchestration layer for multi-session work. 中文名：汐儿的桥。",
+  "version": "0.9.1",
+  "description": "Bridge across sessions: one session can see what the others are talking about, and dispatch different tasks to several subagents in parallel. 一个会话看得见别的会话在聊什么，也能把不同的任务分给几个子代理各干一段。",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -40,12 +40,7 @@
     }
   },
   "engines": {
-    "node": ">=20",
-    "dsh": ">=0.2.1-rc.2 <0.5.0"
-  },
-  "scripts": {
-    "check": "node --check index.js && node --check client.js",
-    "test": "node --test test/*.test.mjs"
+    "node": ">=20"
   },
   "keywords": [
     "dsh",
@@ -53,14 +48,13 @@
     "deepseek-harness",
     "cordis-plugin",
     "sessions",
-    "bridge",
-    "orchestration",
-    "subagents"
+    "bridge"
   ],
   "author": {
     "name": "Lh1314-China",
     "url": "https://github.com/Lh1314-China"
   },
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lh1314-China/dsh-shiori-bridge.git"
@@ -68,6 +62,5 @@
   "homepage": "https://github.com/Lh1314-China/dsh-shiori-bridge#readme",
   "bugs": {
     "url": "https://github.com/Lh1314-China/dsh-shiori-bridge/issues"
-  },
-  "license": "MIT"
+  }
 }
