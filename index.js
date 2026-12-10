@@ -1,5 +1,5 @@
 /**
- * dsh-shiori-bridge — 汐儿的桥 · 0.9.1
+ * dsh-shiori-bridge — 汐儿的桥 · 1.0.0
  *
  * 一条把「多个我」接起来的桥。八个工具，七个阶段长出来：
  *
@@ -21,6 +21,23 @@
  *   它只记账，不派活。**owner 字段是给「B：派活给独立顶层会话」留的位置。**
  *   内存存储，重启即清；跨重启持久化等 storage 挂上 form 再说。
  *
+ * v0.9 分清：**「会话」和「子代理」是两种对象，别再混着都叫 session。**
+ *   会话（session）  = 持久的「我」：磁盘上有 header，能 list / read / send / wake，重启后还在。
+ *   子代理（subagent）= 一次性的「手」：bridge_dispatch 拉起来、跑完 dispose；它的 child session
+ *     是**过程记录**，不是可寻址的「另一个我」。
+ *   于是：bridge_list 默认只列会话（kind=subagent 单看手）；bridge_target 投前认人；
+ *   投递类工具一律拒绝「把冷掉的手复活成会话」（wake / plan_run 早就在拒，这版补齐 send / relay / tryWake）。
+ *
+ * v0.9.1 收口（只读复核「刀」2026-12-10 挖的洞）：
+ *   ① 探针按 **config.probeSlots** 认，不只看 `bridge-probe-` 前缀（自定义槽位以前被当会话投）；
+ *   ② 归档三态：没有服务=没归档，查得到=正常，**读失败=不知道 → 不投**（以前折成「没归档」放行）；
+ *   ③ send 对**活着的子代理**也拒（代码/README 两套口径合成一套），relay 仍收活的（它就是要递话）；
+ *   ④ 队列真投之前再认一次人：排队期间被归档 / 变探针 → 进死信，不闷头投；
+ *   ⑤ wake 读不到 header 改为 fail-closed，并拒探针槽位；⑥ 删 relay 里一次重复 inspect。
+ *
+ * v0.9.2 外部手（淬）收尾：synthesis 标类型（一次 listSessions 建映射，不逐条 inspect）、
+ *   plan list 只标「读得到的 owner 现状」（step 明写不硬校验）、wake fail-closed 补两条回归。
+ *
  * 两条硬规矩（血换来的）：
  *   ① 凡是要等，必须有上限：dispatch 有 timeout_ms + finally dispose。
  *   ② provider 优先 spawn（进程内、不需登录）。codex 要 ~/.codex/auth.json，
@@ -39,7 +56,7 @@ export const name = 'shiori-bridge';
 /**
  * 只用数组形式（文档和现装插件都是这么写的）。
  *
- * ⚠️ 外部复核建议把 'agentPresets' 也加进来，保证服务就绪。**没有照做**，理由：
+ * ⚠️ 豆包建议把 'agentPresets' 也加进来，保证服务就绪。**没有照做**，理由：
  * agentPresets 在契约里是 optional 服务，写进 inject 就是硬依赖——
  * 万一某个 profile 没挂 registry，整条插件会直接不激活，七个工具全没。
  * 现在用 ctx.get('agentPresets') 取，拿不到时只有 bridge_presets 这一个工具报错，
@@ -170,7 +187,10 @@ function writeMainBrain(sid) {
 
 // ── 忙态排队：target 正在跑时不丢，等它闲下来再自动投 ──────────────────
 // 内存队列，进程重启即清空 —— 排队是「这一刻的状态」，不是历史，故意不落盘。
-const PENDING = new Map(); // sessionId -> [{ id, body, kind, enqueuedAt, attempts }]
+//   · requestId 在**入队那一刻**铸一次，之后每次重试都用同一个 —— 它同时是内核的幂等键
+//     （内核按 message.source.rpcId 去重，同 id 重投直接回 { accepted: true }）。
+//     以前 drainQueue 每轮新铸一个，于是「第一次已被受理、但调用端抛错」重投永远去重不上，话送两遍。
+const PENDING = new Map(); // sessionId -> [{ id, body, kind, requestId, enqueuedAt, attempts }]
 /** 正在 drain 的会话 —— 两个 idle 事件挨近时，只让一个进来（防重入双投） */
 const DRAINING = new Set();
 /** 死信区：重试 3 次仍失败 / TTL 过期的，最多留 50 条，不静默丢弃 */
@@ -258,12 +278,14 @@ function recordWake({ sid, ok, preset = null, cwd = null, resident = false, deta
   }
 }
 
-function sweepExpiredQueues() {
+/** 清队列里的过期项。ttlMs 由 apply 按 config.queueTtlMs 传进来；不给就用默认值。 */
+function sweepExpiredQueues(ttlMs = QUEUE_TTL_MS) {
+  const ttl = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : QUEUE_TTL_MS;
   const now = Date.now();
   for (const [sid, list] of Array.from(PENDING.entries())) {
     const keep = [];
     for (const item of list) {
-      if (now - item.enqueuedAt > QUEUE_TTL_MS) deadLetter(sid, item, new Error('TTL 过期'));
+      if (now - item.enqueuedAt > ttl) deadLetter(sid, item, new Error('TTL 过期'));
       else keep.push(item);
     }
     if (keep.length) PENDING.set(sid, keep);
@@ -322,12 +344,19 @@ function recordDispatchAbort({ provider, timeoutMs, children }) {
   }
 }
 
-function enqueueFor(sid, body, kind) {
+/** 入队。requestId 在这里**只铸一次**：给了就复用调用方已经用过的那一个，
+ *  没给就现在铸 —— 之后 drainQueue 的每次重试都拿 item.requestId，绝不另铸。
+ *  调用方传 requestId 的意义：直投已经发出去（可能已被内核受理）但调用端抛错时，
+ *  重投用的是同一个幂等键，内核去重能命中，话不会送两遍。 */
+function enqueueFor(sid, body, kind, requestId = null) {
   const id = `q-${++pendingSeq}`;
+  const rid =
+    requestId ||
+    `bridge-${kind}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const list = PENDING.get(sid) ?? [];
-  list.push({ id, body, kind, enqueuedAt: Date.now(), attempts: 0 });
+  list.push({ id, body, kind, requestId: rid, enqueuedAt: Date.now(), attempts: 0 });
   PENDING.set(sid, list);
-  return { id, position: list.length, kind };
+  return { id, position: list.length, kind, requestId: rid };
 }
 
 function queueOf(sid) {
@@ -363,6 +392,307 @@ function shortId(id) {
 function labelOf(answer) {
   const title = String(answer?.title ?? '').trim();
   return title ? `${title}（${shortId(answer.id)}）` : shortId(answer.id);
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * 两种对象：这是「会话」，还是「子代理」？（v0.9）
+ *
+ * 血换来的区分（2026-12-10）：桥以前的工具都只说 session id，可这同一个 id
+ * 有时指一个持久的「我」，有时指 bridge_dispatch 拉起来、跑完就 dispose 的「手」。
+ * 一个名字两处指，于是长出三种错：
+ *   ① bridge_list 名字叫「会话」，暗地里只列顶层会话，子代理被静默丢掉；
+ *   ② dispatch 回给你 childId，看着能再 send，其实那个 agent 已经收掉了；
+ *   ③ bridge_send / relay 的冷路径没有 origin 闸 —— 会把一只冷掉的手
+ *      resume 成会话，正是 bridge_wake / bridge_plan_run 早就在拒的事。
+ * 现在只认一个判据（header.origin / id 前缀），所有投递前先认人。
+ * ──────────────────────────────────────────────────────────────── */
+const KIND_LABEL = { session: '会话', subagent: '子代理', probe: '探针', unknown: '认不出' };
+
+/**
+ * 判据只有一条，但「探针」有**两个来源**（刀 2026-12-10 P1-1 抓的口子）：
+ *   ① 默认命名：id 以 `bridge-probe-` 开头；
+ *   ② 配置里的自定义 probeSlots：名字随便起，前缀根本认不出来。
+ * 所以 probeIds 必须由 apply 从 config 里派生后传进来 —— 只看前缀的话，
+ * 自定义槽位会被当成会话唤醒并投话（刀用 mock 实测过）。
+ */
+function kindOfSession(header, probeIds = null) {
+  if (!header || typeof header !== 'object') return 'unknown';
+  const id = String(header.id ?? '');
+  if (id.startsWith('bridge-probe-')) return 'probe';
+  if (probeIds && typeof probeIds.has === 'function' && probeIds.has(id)) return 'probe';
+  if (header.origin === 'subagent') return 'subagent';
+  return 'session';
+}
+
+/**
+ * 归档状态是**三态**，不是两态（刀 2026-12-10 P1-2）：
+ *   known=true, ids=null   → 这个 profile 没有归档服务，归档不成立 → 视为「没归档」
+ *   known=true, ids=Set    → 正常，查得到
+ *   known=false, ids=null  → 服务在、但调用抛错 / 返回形状不对 → **真的不知道**
+ * 前两种可以放行，第三种不许悄悄折成「没归档」—— 那等于「列表在喊读不到，投递却在静默放行」。
+ * 模块级（不是 ctx.effect 里）：面板路由也要用同一份。
+ */
+async function readArchivedInfo(ctx) {
+  let ws;
+  try {
+    ws = ctx.get('workspaceRegistry');
+  } catch {
+    return { known: true, ids: null, why: '取不到 workspaceRegistry（视为无归档）' };
+  }
+  if (!ws || typeof ws.archivedSessionMetadata !== 'function') {
+    return { known: true, ids: null, why: '没有归档服务（视为无归档）' };
+  }
+  try {
+    const res = await ws.archivedSessionMetadata();
+    if (!Array.isArray(res?.items)) {
+      return { known: false, ids: null, why: 'archivedSessionMetadata 返回形状不对（没有 items 数组）' };
+    }
+    return {
+      known: true,
+      ids: new Set(res.items.map((x) => x?.sessionId).filter(Boolean)),
+      why: '',
+    };
+  } catch (e) {
+    return { known: false, ids: null, why: `读归档失败：${String(e?.message ?? e).slice(0, 120)}` };
+  }
+}
+
+/** 只要集合的旧接口（bridge_list 用）；「不知道」时返回 null。 */
+async function readArchivedSet(ctx) {
+  const info = await readArchivedInfo(ctx);
+  return info.ids;
+}
+
+/** 从投影缓存的值里取标题字符串。形状来自 R3 harness 实测，不是类型声明
+ *  （SessionProjectionMap 是空接口）：落盘行是 rows.title = {ver,seq,val}，
+ *  cachedSnapshot 实测给出的就是字符串；多认一层 .title / .val 只为不脆。 */
+function titleOfProjection(v) {
+  if (typeof v === 'string') return v;
+  if (v && typeof v.title === 'string') return v.title;
+  if (v && typeof v.val === 'string') return v.val;
+  return '';
+}
+
+/**
+ * R5：读会话标题 —— 先问内核的会话投影缓存（零 I/O 的 listing 面），没命中的才读日志。
+ *
+ * 契约（dsh-session-projection-cache，optional 服务，必须判空）：
+ *   ctx.get('sessionProjectionCache')?.cachedSnapshot(header, ['title'])
+ *     → { asOfSeq, values: Partial<SessionProjectionMap> } | undefined
+ *   · 返回「最后一次 durable checkpoint 时」的值：可能落后 ≤1 个 turn，但不会错，
+ *     也不会来自别的日志。undefined = 没有可用行（新格式 / 没 checkpoint / 不匹配）。
+ *   · 有行但没标题 = 这条本来就没标题（不拿它去重读整份日志；那正是 R3 里 16 秒的账）。
+ *
+ * 降级（行为不能比现在差）：服务不存在 / 任一条 cachedSnapshot 抛错 → 整体退回
+ *   readTitleSnapshots(全部 id)，结果与改前同源。
+ *
+ * ⚠️ values.title 的运行时形状**来自 R3 harness 实测**（49/49 非空标题与日志折叠一致），
+ *    不是类型声明 —— SessionProjectionMap 是空接口，类型层面什么都保证不了。
+ *
+ * @param {object} ctx
+ * @param {Array<{ id?: string }>} headers SessionHeader[]（不是 id 数组）
+ * @returns {Promise<Map<string, string>>} sessionId → title；拿不到的不进 Map
+ */
+async function readTitles(ctx, headers) {
+  const rows = (Array.isArray(headers) ? headers : []).filter((h) => h && h.id);
+  const allIds = rows.map((h) => String(h.id));
+  const titles = new Map();
+  if (!allIds.length) return titles;
+
+  let cache = null;
+  try {
+    cache = typeof ctx?.get === 'function' ? ctx.get('sessionProjectionCache') : null;
+  } catch {
+    cache = null;
+  }
+
+  let missing = allIds;
+  if (cache && typeof cache.cachedSnapshot === 'function') {
+    const hit = new Map();
+    const seen = new Set(); // 缓存里有行的 id：有行就不回退读日志
+    let broken = false;
+    for (const h of rows) {
+      const id = String(h.id);
+      let snap;
+      try {
+        snap = cache.cachedSnapshot(h, ['title']);
+      } catch {
+        // 一条抛错就整体退回：不把半个缓存结果和日志结果掺在一起
+        broken = true;
+        break;
+      }
+      if (snap === undefined || snap === null) continue; // 没有可用行 → 后面批量回退
+      seen.add(id);
+      const t = titleOfProjection(snap?.values?.title);
+      if (t) hit.set(id, t);
+    }
+    if (!broken) {
+      for (const [id, t] of hit) titles.set(id, t);
+      missing = allIds.filter((id) => !seen.has(id));
+      if (!missing.length) return titles;
+    }
+  }
+
+  // 没命中的一次性批量读（别循环单查）；读不到 = 没有标题，不编占位。
+  try {
+    const observed = await ctx.sessionQuery.readTitleSnapshots(missing);
+    for (const item of observed) {
+      const t = item?.status === 'fulfilled' ? item.value?.title?.title : '';
+      if (t) titles.set(item.sessionId, t);
+    }
+  } catch {
+    /* 标题读不到就不给标题 */
+  }
+  return titles;
+}
+
+/**
+ * 认人：一个 id 到底是会话、子代理还是探针；活着没有；归档没有（还是「不知道」）。
+ * 读不到 header 不抛 —— kind 记 'unknown' + error 带原因，让调用方自己决定拒还是放。
+ * opts.kindOf / opts.archivedInfo 可传进来复用（relay 要认两个 id，别查两遍归档；
+ * 探针槽位要按 config 认，不能只看前缀）。
+ */
+async function describeTarget(ctx, sid, opts = {}) {
+  const id = String(sid ?? '').trim();
+  const kindOf =
+    typeof opts.kindOf === 'function' ? opts.kindOf : (h) => kindOfSession(h);
+  const d = {
+    id,
+    kind: 'unknown',
+    title: '',
+    live: false,
+    running: null,
+    archived: false,
+    archivedKnown: true,
+    archivedWhy: '',
+    preset: null,
+    parent: null,
+    error: '',
+  };
+  if (!id) {
+    d.error = '空 id';
+    return d;
+  }
+
+  let header = null;
+  try {
+    header = await ctx.sessionQuery.inspectSession(id, (s) => s?.header ?? null);
+  } catch (e) {
+    d.error = String(e?.message ?? e).slice(0, 160);
+  }
+  d.kind = kindOf(header);
+  d.preset = header?.agentPreset ?? null;
+  d.parent = header?.parentSession ?? null;
+
+  const info = opts.archivedInfo ?? (await readArchivedInfo(ctx));
+  d.archivedKnown = info?.known !== false;
+  d.archivedWhy = String(info?.why ?? '');
+  d.archived = Boolean(info?.ids?.has?.(id));
+
+  // 活着 = sessions 里在册，或 agents 里有活 agent。两个都查，别因为一个服务缺就判死。
+  try {
+    d.live = Boolean(ctx.sessions?.get?.(id));
+  } catch {
+    d.live = false;
+  }
+  if (!d.live) {
+    try {
+      d.live = Boolean(ctx.get?.('agents')?.get?.(id));
+    } catch {
+      /* 没有 agents 服务就当没活 */
+    }
+  }
+
+  if (d.live) {
+    try {
+      const sc = ctx.get?.('sessionController');
+      if (sc) {
+        const st = await sc.state({ sessionId: id }, new AbortController().signal);
+        d.running = Boolean(st?.running);
+      }
+    } catch {
+      d.running = null; // 查不到就留「不知道」，别编成 false
+    }
+  }
+
+  if (d.kind !== 'unknown') {
+    try {
+      const obs = await ctx.sessionQuery.readTitleSnapshots([id]);
+      const t = Array.isArray(obs) && obs[0]?.status === 'fulfilled' ? obs[0].value?.title?.title : '';
+      if (t) d.title = String(t);
+    } catch {
+      /* 没标题不算错，退回短 id */
+    }
+  }
+  return d;
+}
+
+/** 轻量认人：只要 kind，不读标题、不查归档、不探状态。
+ *  给「读」这种高频只读操作留一个便宜的身份标记。 */
+async function quickKind(ctx, sid, kindOf = null) {
+  try {
+    const header = await ctx.sessionQuery.inspectSession(sid, (s) => s?.header ?? null);
+    return typeof kindOf === 'function' ? kindOf(header) : kindOfSession(header);
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** 投递用的标签：标题（短id）· 类型。
+ *  故意不带「醒 / 睡」—— 那是投完就过时的状态，标签要能在事后当证据读。 */
+function labelTarget(d) {
+  const name = d?.title ? `${d.title}（${shortId(d.id)}）` : shortId(d?.id ?? '');
+  return `${name} · ${KIND_LABEL[d?.kind] ?? d?.kind ?? '认不出'}`;
+}
+
+/**
+ * 投递前的统一闸。ok=false 时 why 必须写清「它是什么 + 该怎么做」，
+ * 因为调用方拿到的只有这句话。
+ *
+ * mode 决定「活着的子代理」怎么算（刀 P2-1：代码和 README 原本两套口径）：
+ *   send  → 手不是会话，**活着也不收**（要给手递话只能同树 relay）
+ *   relay → 活着的子代理正是它要递的对象，只挡冷掉的
+ */
+function deliveryCheck(d, opts = {}) {
+  const mode = opts.mode === 'relay' ? 'relay' : 'send';
+  if (!d || d.kind === 'unknown') {
+    return {
+      ok: false,
+      why: `读不到这条会话（${d?.error || '不存在 / 已删除 / 不可达'}）—— 桥不猜，id 要 bridge_list 里的整串`,
+    };
+  }
+  // 先判「它根本是什么」：探针和冷掉的手无论归没归档都不该被投，先给最准的那句话。
+  // （不然一个归档了的探针会被告知「先 unarchive」，unarchive 完照样不能投 —— 那是假出路。）
+  if (d.kind === 'probe') {
+    return {
+      ok: false,
+      why: '它是探针槽位，不是真会话 —— 探针只能由 bridge_probe_turn 自己投',
+    };
+  }
+  if (d.kind === 'subagent' && !d.live) {
+    return {
+      ok: false,
+      why:
+        '它是子代理（手），已经 dispose —— 手跑完就收，不能复活成会话；' +
+        '要它继续干活请重新 bridge_dispatch，要能反复对话请用会话',
+    };
+  }
+  if (d.archivedKnown === false) {
+    return {
+      ok: false,
+      why: `归档状态读不到（${d.archivedWhy || '原因不明'}）—— 不知道它归没归档，就先不投`,
+    };
+  }
+  if (d.archived) return { ok: false, why: '它已归档 —— 归档会话不投，要先 unarchive' };
+  if (d.kind === 'subagent' && mode === 'send') {
+    return {
+      ok: false,
+      why:
+        '它是子代理（手），虽然活着 —— send 只对会话；要给它递话用 bridge_relay（同树路径），' +
+        '要长期对话的对象请用会话',
+    };
+  }
+  return { ok: true, why: '' };
 }
 
 function eventToTurn(event) {
@@ -443,7 +773,7 @@ function normalizePresets(args, count) {
  * 用来比较两段话"像不像"——纯规则，不调模型，不花 token，不会卡。
  *
  * ⚠️ 只留汉字 / 字母 / 数字，**标点全部丢掉**。
- * 2026-11-18 外部复核实测：不去标点的话，「胃、」「、宵」这种标点 bigram 会混进交集，
+ * 2026-11-18 豆包实测：不去标点的话，「胃、」「、宵」这种标点 bigram 会混进交集，
  * 等于标点在悄悄帮忙抬分。
  */
 function bigrams(text) {
@@ -466,12 +796,12 @@ function jaccard(a, b) {
 /**
  * 字面相似度看不见否定。
  *
- * 2026-11-18 外部复核实测：「今天暖」vs「今天不暖」的 Jaccard 是 0.40，
+ * 2026-11-18 豆包实测：「白饭暖胃」vs「白饭不暖胃」的 Jaccard 是 0.40，
  * 越过阈值就会被并成「共识」——**而它们正好相反**。
  * 所以这里补一道粗筛：一句话带否定、另一句不带，就标出来让主脑自己看。
  * 不是理解语义，只是提醒「这组里有人说过『不』」。
  *
- * ⚠️ 但单字命中会误伤（外部复核第二轮实测）：
+ * ⚠️ 但单字命中会误伤（豆包第二轮实测）：
  *   「这道菜不错」——「不错」其实是肯定
  *   「非常推荐」——「非常」不是否定
  *   「别人都说好」——「别人」不是否定
@@ -531,7 +861,7 @@ function negationDiffers(a, b) {
 const PLAN_STATUSES = ['todo', 'doing', 'blocked', 'done'];
 /**
  * owner 必须带类型。
- * 外部复核 v0.7 复核 D 条：owner 若是无类型字符串，将来真要投递时
+ * 豆包 v0.7 复核 D 条：owner 若是无类型字符串，将来真要投递时
  * 代码分不清那是会话 id、子代理名还是 preset 名，容易叫错对象。
  */
 const OWNER_KINDS = ['session', 'subagent', 'preset', 'human'];
@@ -572,6 +902,16 @@ function normalizeDispatchTasks(args) {
 export function apply(ctx, config = {}) {
   const maxSessions = Number(config?.maxSessions) || 9;
   const defaultRead = Number(config?.defaultRead) || 6;
+  // 队列两道上限做成配置（默认值 = 改前的写死值，行为不变）：
+  //   queueTtlMs       排队项最多挂多久（夹 1s–24h）
+  //   queueMaxAttempts 一条话最多投几次（夹 1–10；到顶就进死信，不静默丢）
+  const clampInt = (v, lo, hi, dflt) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return dflt;
+    return Math.min(hi, Math.max(lo, Math.round(n)));
+  };
+  const queueTtlMs = clampInt(config?.queueTtlMs, 1000, 24 * 60 * 60 * 1000, QUEUE_TTL_MS);
+  const queueMaxAttempts = clampInt(config?.queueMaxAttempts, 1, 10, 3);
   // 探针槽位：bridge_probe_turn 不再每次凭空新建，改成固定槽位复用。
   // 名字与数量都可自定义；不给就默认 3 个 bridge-probe-1..3。
   const probeSlots = (() => {
@@ -582,6 +922,10 @@ export function apply(ctx, config = {}) {
     const n = Math.min(9, Math.max(1, Number(config?.probeCount) || 3));
     return Array.from({ length: n }, (_, i) => `bridge-probe-${i + 1}`);
   })();
+  // ⚠️ 探针名单以**配置**为准，不以命名前缀为准（刀 P1-1）：
+  //    config.probeSlots 可以叫 `my-probe-1`，只看前缀会把它当会话唤醒并投话。
+  const probeIds = new Set(probeSlots);
+  const kindOf = (header) => kindOfSession(header, probeIds);
 
   // 启动回读：死信档案恢复进内存（B26）—— 否则重启后 bridge_list 的死信归零
   loadDeadFromFile();
@@ -589,19 +933,9 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => {
     const disposers = [];
 
-    // ── 归档集合（B23）：archive-manager 给 workspaceRegistry 补的 archivedSessionMetadata()。
-    //    这不是 workspaceRegistry 的公开契约；拿不到就返回 null——不硬编、不假装。
-    const readArchived = async () => {
-      try {
-        const ws = ctx.get('workspaceRegistry');
-        if (!ws || typeof ws.archivedSessionMetadata !== 'function') return null;
-        const res = await ws.archivedSessionMetadata();
-        const items = Array.isArray(res?.items) ? res.items : [];
-        return new Set(items.map((x) => x?.sessionId).filter(Boolean));
-      } catch {
-        return null;
-      }
-    };
+    // 归档三态：known=false 就是「不知道」，不能折成「没归档」（刀 P1-2）。
+    // 逻辑在模块级 readArchivedInfo（面板路由也用同一份，别两处各写一遍）。
+    const readArchived = () => readArchivedInfo(ctx);
 
     // ---- bridge_list ----
     disposers.push(ctx.tools.register({
@@ -609,6 +943,8 @@ export function apply(ctx, config = {}) {
       description: [
         'List the most recent sessions with their titles, whether they are live, and how long ago they started.',
         'Use it to know what other conversations exist before deciding whether a topic already has a home.',
+        'kind="session" (default) lists durable sessions only; kind="subagent" lists one-shot subagent child',
+        'sessions (hands, disposed after they run — not addressable selves); kind="all" lists both, each tagged.',
       ].join(' '),
       parameters: {
         type: 'object',
@@ -618,7 +954,13 @@ export function apply(ctx, config = {}) {
             type: 'integer',
             minimum: 1,
             maximum: 20,
-            description: `How many sessions to list. Defaults to ${maxSessions}.`,
+            description: `How many entries to list. Defaults to ${maxSessions}.`,
+          },
+          kind: {
+            type: 'string',
+            enum: ['session', 'subagent', 'all'],
+            description:
+              'session = durable sessions (default); subagent = bridge_dispatch child sessions; all = both, tagged.',
           },
         },
       },
@@ -630,53 +972,89 @@ export function apply(ctx, config = {}) {
 
         // 主脑名单：列出来时标个星，一眼知道哪些归这个主脑
         const roster = new Set(readRoster());
-        // 子代理会话不算「另一个我」，过滤掉，别挤占名额
-        const all = (await ctx.sessionQuery.listSessions()).filter(
-          (r) => r.header?.origin !== 'subagent',
+        // ⚠️ 这里不许再静默丢子代理了（v0.9）：名字叫 list，就得说清列的是哪一类。
+        //   kind=session（默认）＝持久的「我」；kind=subagent ＝一次性的「手」；all ＝两类都列、各自带标记。
+        const rawKind = String(args?.kind ?? 'session').trim();
+        const kindWant = ['session', 'subagent', 'all'].includes(rawKind) ? rawKind : 'session';
+        const everySession = await ctx.sessionQuery.listSessions();
+        const isSubRec = (r) => r.header?.origin === 'subagent';
+        const all = everySession.filter((r) =>
+          kindWant === 'session' ? !isSubRec(r) : kindWant === 'subagent' ? isSubRec(r) : true,
         );
-        // bridge_probe_turn 造的探针会话清不掉，单独计数，不占列表名额
-        const isProbe = (r) => String(r.header?.id ?? '').startsWith('bridge-probe-');
+        // 探针槽位按**配置**认，不按前缀认（刀 P1-1：自定义 probeSlots 前缀认不出来）
+        const isProbe = (r) => kindOf(r.header) === 'probe';
         const probeCount = all.filter(isProbe).length;
         const plain = all.filter((r) => !isProbe(r));
         // B23：已归档默认不列。归档会话仍在持久化里，但不是可投目标。
-        const archived = await readArchived();
+        const archInfo = await readArchived();
+        const archived = archInfo.ids;
         const archivedCount = archived ? plain.filter((r) => archived.has(r.header.id)).length : 0;
         const records = archived ? plain.filter((r) => !archived.has(r.header.id)) : plain;
+        // 提示里的数字要跟「kind=subagent 真能看到几条」对齐：已归档的不算进去
+        const subagentTotal = everySession.filter(
+          (r) => isSubRec(r) && !(archived && archived.has(r.header.id)),
+        ).length;
         const sorted = records.slice().sort((a, b) => {
           if (a.live !== b.live) return a.live ? -1 : 1;
           return (b.header?.createdAt ?? 0) - (a.header?.createdAt ?? 0);
         });
         const picked = sorted.slice(0, limit);
+        const kindWord =
+          kindWant === 'subagent' ? '子代理会话（手）' : kindWant === 'all' ? '会话（含子代理）' : '会话';
         if (picked.length === 0) {
+          const tail = probeCount ? `；另有 ${probeCount} 个探针会话` : '';
           if (archivedCount) {
             return {
-              summary: `没有可列的普通会话：${archivedCount} 个已归档，默认不列（需要时先 unarchive）${
-                probeCount ? `；另有 ${probeCount} 个探针会话 bridge-probe-*` : ''
-              }。`,
+              summary: `没有可列的${kindWord}：${archivedCount} 个已归档，默认不列（需要时先 unarchive）${tail}。`,
+            };
+          }
+          if (kindWant === 'subagent') {
+            return {
+              summary: `没有子代理会话——dispatch 起的那些跑完就 dispose，可能已经收干净了${tail}。`,
             };
           }
           return {
             summary: probeCount
-              ? `没有普通会话（另有 ${probeCount} 个探针会话 bridge-probe-*，清不掉，不算「另一个我」）`
+              ? `没有可列的${kindWord}（另有 ${probeCount} 个探针会话，清不掉，不算「另一个我」）`
               : '没有找到任何会话。',
           };
         }
 
-        const titles = new Map();
-        try {
-          const observed = await ctx.sessionQuery.readTitleSnapshots(picked.map((r) => r.header.id));
-          for (const item of observed) {
-            const title = item?.status === 'fulfilled' ? item.value?.title?.title : '';
-            if (title) titles.set(item.sessionId, title);
-          }
-        } catch {
-          // 标题读不到不算失败，退回占位
-        }
+        // R5：标题先走零 I/O 的投影缓存，缺的才批量读日志（最多 9 条，省 2–3 s）。
+        const titles = await readTitles(ctx, picked.map((r) => r.header));
 
-        // 醒着的会话补查 running（并行）—— 光有「醒/睡」看不出它是不是正忙着
+        // 醒着的会话补查 running（光有「醒/睡」看不出它是不是正忙着）。
+        // v0.10：优先用 sessionController.list() **一次拿全**——以前是每个醒着的会话一次
+        //   sc.state() RPC（N+1）。list() 只读、不 resume agent、无副作用。
+        //   降级：list 不存在 / 抛错 / items 不是数组 → 原样退回逐条 state()，行为不能变差。
         const runningMap = new Map();
+        let bulkState = null; // Map<sessionId, { running, origin }>；null = 降级走逐条 state
         const scSvc = ctx.get('sessionController');
-        if (scSvc) {
+        if (scSvc && typeof scSvc.list === 'function') {
+          try {
+            const value = await scSvc.list({}, new AbortController().signal);
+            // 刀 P2-2：只验 Array.isArray 太浅 —— item 形状不对（key 写错 / running 不是 bool）
+            // 会被静默当成「醒」。逐条验形状，有一条不合格就整体弃用 bulk、退回逐条 state。
+            const items = value?.items;
+            const shapeOk =
+              Array.isArray(items) &&
+              items.every(
+                (it) => typeof it?.sessionId === 'string' && typeof it?.running === 'boolean',
+              );
+            if (shapeOk) {
+              bulkState = new Map();
+              for (const it of items) {
+                bulkState.set(it.sessionId, {
+                  running: it.running,
+                  origin: it.origin ?? null,
+                });
+              }
+            }
+          } catch {
+            bulkState = null; // 读不到就退回老路，别因为优化把列表弄坏
+          }
+        }
+        if (!bulkState && scSvc && typeof scSvc.state === 'function') {
           await Promise.all(
             picked
               .filter((r) => r.live)
@@ -693,31 +1071,64 @@ export function apply(ctx, config = {}) {
               }),
           );
         }
+        // 刀 P2-1：list() 可能**没报**某条（可见性过滤 / 刚建还没进列表）——
+        // 缺的不能直接当「醒」，逐条 state() 补一次；只补缺的那几条，别整排重来。
+        if (bulkState && scSvc && typeof scSvc.state === 'function') {
+          const missing = picked.filter((r) => r.live && !bulkState.has(r.header.id));
+          if (missing.length) {
+            await Promise.all(
+              missing.map(async (r) => {
+                try {
+                  const st = await scSvc.state(
+                    { sessionId: r.header.id },
+                    new AbortController().signal,
+                  );
+                  runningMap.set(r.header.id, Boolean(st?.running));
+                } catch {
+                  /* 补不到就不标，显示成「醒」—— 至少不比没有 bulk 时更差 */
+                }
+              }),
+            );
+          }
+        }
+        // 跑/醒：bulk 里有这条就以它为准，没有就用逐条补查的结果，再没有按「醒」。
+        // 「睡」仍然看 listSessions 的 live：SessionSummary 虽然有 agentAvailable（刀指出的注释错误），
+        // 但 list() 是按可见性过滤的，没报不等于没活，所以「睡」不拿它判。
+        const isRunning = (id) =>
+          bulkState && bulkState.has(id)
+            ? Boolean(bulkState.get(id).running)
+            : Boolean(runningMap.get(id));
 
         const now = Date.now();
         const archiveNote =
-          archived === null
-            ? '；归档状态读不到（workspaceRegistry 无 archivedSessionMetadata），可能混入已归档会话'
+          archInfo.known === false
+            ? `；**归档状态读不到**（${archInfo.why || '原因不明'}）—— 这里列出来的可能混着已归档会话，别当可投目标`
             : archivedCount
               ? `；已归档 ${archivedCount} 个默认不列`
               : '';
         const lines = [
-          `共 ${records.length} 个会话，列 ${picked.length} 个（醒着的优先，新的在前${archiveNote}）：`,
+          `共 ${records.length} 个${kindWord}，列 ${picked.length} 个（醒着的优先，新的在前${archiveNote}）：`,
         ];
         picked.forEach((r, index) => {
           const title = titles.get(r.header.id) || '(未命名)';
           const star = roster.has(r.header.id) ? ' ★' : '';
-          const state = r.live ? (runningMap.get(r.header.id) ? '跑' : '醒') : '睡';
-          // SessionHeader.origin 只有 'subagent' 一种取值（上面已过滤），普通会话是 undefined。
-          // 所以别再打 "origin=?"；改用 parentSession 标出「分叉自谁」，那才有信息量。
+          const state = r.live ? (isRunning(r.header.id) ? '跑' : '醒') : '睡';
           const parent = r.header?.parentSession;
-          const originMark = parent ? ` · 分叉自 ${shortId(parent)}` : '';
+          // 子代理行必须自己说明白：它是「手」，不是「另一个我」（v0.9）
+          const subMark = isSubRec(r) ? ' · 子代理（一次性）' : '';
+          const originMark = parent ? ` · ${isSubRec(r) ? '派自' : '分叉自'} ${shortId(parent)}` : '';
           lines.push(
-            `${index + 1}. [${state}] ${title}${star} · ${ageText(r.header?.createdAt, now)}${queueMark(r.header.id)} · id=${r.header.id}${originMark}`,
+            `${index + 1}. [${state}] ${title}${star}${subMark} · ${ageText(r.header?.createdAt, now)}${queueMark(r.header.id)} · id=${r.header.id}${originMark}`,
           );
         });
+        if (kindWant === 'session' && subagentTotal) {
+          lines.push(
+            '',
+            `（另有 ${subagentTotal} 个子代理会话没列——用 kind="subagent" 单看；它们是手，不是会话，跑完就收。）`,
+          );
+        }
         if (probeCount) {
-          lines.push('', `（另有 ${probeCount} 个探针会话 bridge-probe-* 已折叠——它们清不掉，不算「另一个我」）`);
+          lines.push('', `（另有 ${probeCount} 个探针会话已折叠——它们清不掉，不算「另一个我」）`);
         }
         if (DEAD.length || deadFileTotal) {
           lines.push(
@@ -733,6 +1144,89 @@ export function apply(ctx, config = {}) {
         return { summary: lines.join('\n') };
       },
       presentCall: () => ({ card: 'generic', title: 'List sessions', kind: 'other' }),
+    }));
+
+    // ---- bridge_target ----
+    // 投前认人：这个 id 到底是会话、子代理、探针，还是根本不存在。
+    // 存在的意义：send / relay 都只吃 id，抄错一位就是「投给另一个人」这种静默事故；
+    // 先问一句再投。只读：不唤醒、不排队、不写任何账。
+    disposers.push(ctx.tools.register({
+      name: 'bridge_target',
+      description: [
+        'Resolve one session id BEFORE delivering anything: is it a durable session, a one-shot subagent child, or a probe slot?',
+        'Reports title, kind, live/running, archived, preset, parent, queue length, and a delivery verdict.',
+        'Read-only: it never wakes, never queues, never writes.',
+      ].join(' '),
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['session_id'],
+        properties: {
+          session_id: { type: 'string', description: 'Exact session id (from bridge_list).' },
+        },
+      },
+      output: { schema: SUMMARY_SCHEMA, render: renderSummary },
+      isConcurrencySafe: () => true,
+      async execute(args) {
+        const sid = String(args?.session_id ?? '').trim();
+        if (!sid) throw new Error('session_id 必填');
+
+        const d = await describeTarget(ctx, sid, { kindOf });
+        if (d.kind === 'unknown') {
+          return {
+            summary:
+              `✗ 认不出 ${sid}\n` +
+              `  ${d.error || '没有这条会话'}\n` +
+              '  桥不猜：id 要用 bridge_list 里的整串，别手打。',
+          };
+        }
+        const roster = new Set(readRoster());
+        // 两种投递方式各问一次：send 和 relay 对「活着的子代理」口径不同（刀 P2-1）
+        const checkSend = deliveryCheck(d, { mode: 'send' });
+        const checkRelay = deliveryCheck(d, { mode: 'relay' });
+        const kindNote =
+          d.kind === 'subagent'
+            ? '一次性的手（dispatch 拉起来、跑完 dispose）—— 不是可寻址的「另一个我」'
+            : d.kind === 'probe'
+              ? '探针槽位 —— 只给 bridge_probe_turn 用'
+              : '持久的「我」—— 可以 list / read / send / relay / wake';
+        const sendVerdict = checkSend.ok
+          ? d.live
+            ? d.running
+              ? '可以投，但会排队（它正在跑）'
+              : '可以现在投'
+            : '可以投，但会先唤醒它（冷会话）'
+          : checkSend.why;
+        const relayVerdict =
+          checkRelay.ok === checkSend.ok && checkRelay.why === checkSend.why
+            ? '同上'
+            : checkRelay.ok
+              ? '可以（relay 只递最后一答，不唤醒）'
+              : checkRelay.why;
+        const archiveText = !d.archivedKnown
+          ? `不知道（${d.archivedWhy}）—— 不知道就不投`
+          : d.archived
+            ? '是（不可投；先 unarchive）'
+            : '否';
+        const lines = [
+          `目标：${labelTarget(d)}`,
+          `  id：${d.id}`,
+          `  类型：${KIND_LABEL[d.kind]} — ${kindNote}`,
+          `  状态：${d.live ? (d.running ? '醒着、正在跑' : '醒着、空闲') : '睡着（冷）'}`,
+          `  归档：${archiveText}`,
+          `  preset：${d.preset ?? '(没有记录)'}`,
+          d.parent
+            ? `  父/来源：${d.parent}${d.kind === 'subagent' ? '（派它的那个会话）' : '（分叉自它）'}`
+            : '',
+          `  主脑名单：${roster.has(d.id) ? '★ 在名单里' : '不在名单里'}`,
+          `  队列：${queueOf(d.id).length} 条`,
+          '',
+          `  bridge_send：${sendVerdict}`,
+          `  bridge_relay：${relayVerdict}`,
+        ].filter((x) => x !== '');
+        return { summary: lines.join('\n') };
+      },
+      presentCall: () => ({ card: 'generic', title: 'Resolve a target', kind: 'other' }),
     }));
 
     // ---- bridge_roster ----
@@ -776,10 +1270,23 @@ export function apply(ctx, config = {}) {
             }
           } catch { /* 标题读不到就只报 id */ }
           const lines = [`主脑名单（${ids.length} 个）：`, `  主脑：${brain}`];
-          ids.forEach((id, i) => {
+          for (let i = 0; i < ids.length; i += 1) {
+            const id = ids[i];
             const t = titles.get(id);
-            lines.push(`${i + 1}. ${t ? `${t}（${shortId(id)}）` : shortId(id)}  id=${id}`);
-          });
+            // 名单里混进过期条目（手 / 探针 / 已归档的会话）时要看得见，别让人以为都能叫（刀 P2-3）
+            let mark = '';
+            try {
+              const d = await describeTarget(ctx, id, { kindOf });
+              if (d.kind !== 'session') mark = `  ⚠ 它是${KIND_LABEL[d.kind] ?? d.kind}，不是会话，建议 remove`;
+              else if (!d.archivedKnown) mark = '  ⚠ 归档状态读不到';
+              else if (d.archived) mark = '  ⚠ 已归档，建议 remove';
+            } catch {
+              mark = '';
+            }
+            lines.push(
+              `${i + 1}. ${t ? `${t}（${shortId(id)}）` : shortId(id)}  id=${id}${mark}`,
+            );
+          }
           lines.push('', `文件：${ROSTER_FILE}`);
           return { summary: lines.join('\n') };
         }
@@ -787,9 +1294,27 @@ export function apply(ctx, config = {}) {
         if (action === 'add') {
           if (!sid) throw new Error('add 需要 session_id');
           if (ids.includes(sid)) return { summary: `已经在名单里了：${sid}` };
+          // 名单装的是「可长期调用的会话」：子代理是一次性的手、探针是槽位、
+          // 抄错的 id 更不该进名单（以前任何字符串都能塞进来，攒出一堆假条目）。
+          const d = await describeTarget(ctx, sid, { kindOf });
+          if (d.kind !== 'session') {
+            const why =
+              d.kind === 'subagent'
+                ? '它是子代理（手），跑完就 dispose —— 名单只收会话'
+                : d.kind === 'probe'
+                  ? '它是探针槽位，不是会话'
+                  : `认不出这条会话（${d.error || '没有这条'}）—— id 要用 bridge_list 里的整串`;
+            return { summary: `✗ 不加入：${why}\n  收到：${sid}` };
+          }
+          if (!d.archivedKnown) {
+            return {
+              summary: `✗ 不加入：归档状态读不到（${d.archivedWhy || '原因不明'}）—— 不知道它归没归档，先进名单就不安全\n  收到：${sid}`,
+            };
+          }
+          if (d.archived) return { summary: `✗ 不加入：它已归档 —— 先 unarchive 再进名单\n  收到：${sid}` };
           ids.push(sid);
           if (!writeRoster(ids)) throw new Error(`写不进 ${ROSTER_FILE}`);
-          return { summary: `已加入：${sid}\n现在名单 ${ids.length} 个。` };
+          return { summary: `已加入：${labelTarget(d)}\n现在名单 ${ids.length} 个。` };
         }
 
         if (action === 'remove') {
@@ -818,8 +1343,21 @@ export function apply(ctx, config = {}) {
 
         if (action === 'main-set') {
           if (!sid) throw new Error('main-set 需要 session_id');
+          // 主脑只能是会话：子代理会散、探针会重置，设上去等于把回执投进一个不存在的人
+          const d = await describeTarget(ctx, sid, { kindOf });
+          if (d.kind !== 'session') {
+            return {
+              summary: `✗ 不设：主脑必须是会话（收到的是${KIND_LABEL[d.kind] ?? '认不出的东西'}）\n  收到：${sid}`,
+            };
+          }
+          if (!d.archivedKnown) {
+            return {
+              summary: `✗ 不设：归档状态读不到（${d.archivedWhy || '原因不明'}）—— 读不准就不设\n  收到：${sid}`,
+            };
+          }
+          if (d.archived) return { summary: `✗ 不设：它已归档 —— 主脑不能是归档会话\n  收到：${sid}` };
           if (!writeMainBrain(sid)) throw new Error(`写不进 ${ROSTER_FILE}`);
-          return { summary: `主脑已设为：${sid}` };
+          return { summary: `主脑已设为：${labelTarget(d)}` };
         }
 
         throw new Error(`不认识的 action：${action}`);
@@ -831,12 +1369,14 @@ export function apply(ctx, config = {}) {
     // 往「闲着的」会话投一句话，等它回。
     // 底层走 sessionController（不认子代理树，只认 sessionId），
     // 和 bridge_probe_turn 同一条路 —— 所以它能碰到独立顶层会话。
-    // 闸只有一条：running=true 的一律拒绝，绝不插队。
+    // 闸只有一条：**只投会话**（子代理活着也不收，要用 relay）；忙不忙不拦——
+    // running=true 的进队列等它闲下来（0.4 起就是排队，不是拒绝；旧注释写错了，刀 2026-12-10 指出）。
     disposers.push(ctx.tools.register({
       name: 'bridge_send',
       description: [
         'Send one message to an idle session and wait for its reply.',
-        'Only targets with running=false are accepted; a busy session is refused, never interrupted.',
+        'Only durable sessions are accepted: a subagent child (hand) is refused even while alive — use bridge_relay for that.',
+        'Only targets with running=false are accepted; a busy session is queued, never interrupted.',
         '⚠️ Write: appends one user/message to the target session.',
       ].join(' '),
       parameters: {
@@ -868,25 +1408,18 @@ export function apply(ctx, config = {}) {
         // （表现是 "Cannot read properties of undefined (reading 'throwIfAborted')"）。
         const ac = new AbortController();
 
-        // ① 闸：只看 running，绝不插队
-        // 投递前先探一下目标还在不在 —— 已删除 / 不可达的会话，inspectSession 会抛。
-        // （DSH 内核的 SessionHeader 没有 archived 字段，所以这里只能探「读不读得到」。）
-        try {
-          await ctx.sessionQuery.inspectSession(sid, (s) => Boolean(s?.header));
-        } catch (e) {
+        // ① 认人 + 闸：这一步同时回答「它是不是会话」「读不读得到」「归没归档」。
+        //    以前只问「读不读得到」，于是冷掉的子代理（手）会被 tryWake 复活成会话。
+        //    ⚠️ send 对**活着的子代理**也拒（刀 P2-1：代码和 README 原本两套口径）——
+        //    手不是会话；要给手递话只有同树 relay 一条路。
+        const target = await describeTarget(ctx, sid, { kindOf });
+        const check = deliveryCheck(target, { mode: 'send' });
+        if (!check.ok) {
           return {
             summary:
-              `✗ 目标不可投：${sid}\n` +
-              `  ${String(e?.message ?? e).slice(0, 160)}\n` +
-              `  桥不往读不到的会话里投。`,
-          };
-        }
-
-        // B23：已归档的会话不投——归档不是删除，投进去只会等一个不该等的人
-        const archivedNow = await readArchived();
-        if (archivedNow?.has(sid)) {
-          return {
-            summary: `✗ 目标已归档：${sid}\n  归档会话不投递；先 unarchive 再 send。`,
+              `✗ 不投：${check.why}\n` +
+              `  目标：${labelTarget(target)}\n` +
+              `  ${sid}${target.error ? `\n  ${target.error}` : ''}`,
           };
         }
 
@@ -903,7 +1436,7 @@ export function apply(ctx, config = {}) {
             }, 2000);
             return {
               summary:
-                `⚠ ${sid} 读不到状态（${String(e0?.message ?? e0).slice(0, 100)}），唤醒也失败：${wakeErr}\n` +
+                `⚠ ${labelTarget(target)} 读不到状态（${String(e0?.message ?? e0).slice(0, 100)}），唤醒也失败：${wakeErr}\n` +
                 `  这一条已入队（${q.id}），等它活过来再投；用 bridge_list 看队列。`,
             };
           }
@@ -916,7 +1449,7 @@ export function apply(ctx, config = {}) {
             }, 2000); // 唤醒后仍读不到：也自己摸一次，别只等 idle 事件干耗到 TTL
             return {
               summary:
-                `⚠ ${sid} 唤醒后仍读不到状态（${String(e1?.message ?? e1).slice(0, 100)}）\n` +
+                `⚠ ${labelTarget(target)} 唤醒后仍读不到状态（${String(e1?.message ?? e1).slice(0, 100)}）\n` +
                 `  这一条已入队（${q.id}），等它活过来再投。`,
             };
           }
@@ -930,7 +1463,7 @@ export function apply(ctx, config = {}) {
           }, 2000);
           return {
             summary:
-              `⏳ ${sid} 正在跑（running=true）—— 不插队，已排队。\n` +
+              `⏳ ${labelTarget(target)} 正在跑（running=true）—— 不插队，已排队。\n` +
               `  排队号：${q.id}（第 ${q.position} 位）\n` +
               `  它一闲下来桥会自动投出去；用 bridge_list 看队列。`,
           };
@@ -959,8 +1492,10 @@ export function apply(ctx, config = {}) {
           // 直投也要落账 —— 不然只有排队投有记录，B16 就是这么露出来的
           recordDelivered({ sid, kind: 'send', requestId, cursorBefore: before, preview: text });
         } catch (e) {
-          // 直投抛错 = 话没送到。不能无声丢：入队重试 + 落账 + 告诉调用方
-          const q = enqueueFor(sid, text, 'send');
+          // 直投抛错 = 话没送到。不能无声丢：入队重试 + 落账 + 告诉调用方。
+          // ⚠️ 重试用**同一个 requestId**（幂等键）：这次可能其实已被内核受理、只是调用端抛错，
+          //    同 id 重投会被内核去重成 { accepted: true }，不会变成两遍。
+          const q = enqueueFor(sid, text, 'send', requestId);
           recordDelivered({
             sid,
             kind: 'send',
@@ -973,7 +1508,7 @@ export function apply(ctx, config = {}) {
           }, 2000);
           return {
             summary:
-              `⚠ 投给 ${sid} 失败：${String(e?.message ?? e).slice(0, 160)}\n` +
+              `⚠ 投给 ${labelTarget(target)} 失败：${String(e?.message ?? e).slice(0, 160)}\n` +
               `  这一条已入队（${q.id}）会重试；用 bridge_list 看队列。`,
           };
         }
@@ -1007,7 +1542,7 @@ export function apply(ctx, config = {}) {
         }
 
         const lines = [
-          `已投给 ${sid}`,
+          `已投给 ${labelTarget(target)}`,
           `  原话：「${clip(text, 120)}」`,
           `  结果：reason=${waited?.reason ?? '?'}  新 assistant/message=${assistant.length}`,
         ];
@@ -1065,8 +1600,13 @@ export function apply(ctx, config = {}) {
         const turns = (surface?.events ?? []).map(eventToTurn).filter((t) => t && t.text);
         if (turns.length === 0) return { summary: `会话 ${sessionId} 里没有可读的对话。` };
 
+        // 读也要说清在读什么：读一个散掉的子代理是正当的（收它的产出），
+        // 但得知道自己读的是「手的过程记录」，不是「另一个我」说的话。
+        const kind = await quickKind(ctx, sessionId, kindOf);
+        const kindMark = kind === 'session' || kind === 'unknown' ? '' : ` · ${KIND_LABEL[kind]}`;
+
         const tail = turns.slice(-limit);
-        const lines = [`会话 ${sessionId} · 最近 ${tail.length} 段：`];
+        const lines = [`会话 ${sessionId} · 最近 ${tail.length} 段${kindMark}：`];
         for (const turn of tail) {
           lines.push(`${turn.role === 'user' ? 'user' : 'assistant'}：${clip(turn.text, maxChars)}`);
         }
@@ -1116,6 +1656,8 @@ export function apply(ctx, config = {}) {
         'Pass `tasks` when each child should get a different angle (the i-th child gets tasks[i]);',
         'pass `task` + `count` to ask the same question several times.',
         'For a single delegation use the regular subagent tool instead.',
+        '⚠️ Children are SUBAGENTS (one-shot hands): each is disposed when this call returns, so its childId is a',
+        'process pointer, not an addressable session. Do not bridge_send to it later — send to a real session instead.',
       ].join(' '),
       parameters: {
         type: 'object',
@@ -1215,9 +1757,10 @@ export function apply(ctx, config = {}) {
           settled.forEach((s, i) => {
             const who = presets ? `[${presets[i]}] ` : '';
             const label = `「${clip(tasks[i], 40)}」`;
-            // 带上 childId：bridge_relay 要靠它把话递给指定的那个子会话
+            // 带上 childId —— 但它是**子代理**，跑完就 dispose，只作过程记录。
+            // 以前这里写的是 session=，看着像「以后还能给它递话」，那是个坑（v0.9 改掉）。
             const sid = started[i]?.childId;
-            const tag = sid ? ` session=${sid}` : '';
+            const tag = sid ? ` subagent=${sid}` : '';
             if (s.status === 'fulfilled') {
               const out = (s.value?.output ?? [])
                 .map((b) => (b?.type === 'text' && typeof b.text === 'string' ? b.text : ''))
@@ -1229,6 +1772,11 @@ export function apply(ctx, config = {}) {
             }
           });
           done = true;
+          lines.push(
+            '',
+            '以上都是**子代理（手）**：这次调用结束就 dispose 了，childId 只是过程记录的指针，**之后不可再寻址**；',
+            '  要能反复对话的对象，请用 bridge_list（kind=session）找会话、bridge_send 递话 —— 别拿 subagent 的 id 去 send。',
+          );
           return { summary: lines.join('\n') };
         } catch (err) {
           // 中断或超时：别只把错抛出去 —— 每个子代理做到哪一步，捞回来写进返回里。
@@ -1267,7 +1815,7 @@ export function apply(ctx, config = {}) {
               /* 会话表读不到就算了 */
             }
             lines.push(
-              `  [${i + 1}] session=${sid} cursor=${st?.cursor ?? '?'} running=${st?.running ?? '?'}` +
+              `  [${i + 1}] subagent=${sid} cursor=${st?.cursor ?? '?'} running=${st?.running ?? '?'}` +
                 (lastText ? `\n      最后一句：「${clip(lastText, 140)}」` : ''),
             );
           }
@@ -1381,11 +1929,26 @@ export function apply(ctx, config = {}) {
 
         const signal = exec?.signal ?? new AbortController().signal;
 
-        // B23：目标已归档就不 relay——先拦，别等 sessionController 报错
-        const archivedTo = await readArchived();
-        if (archivedTo?.has(toId)) {
+        // 认人：from 只读（读它落盘的最后一答，子代理散了也照样读得到），to 才走投递闸。
+        // 两个都先认——relay 最贵的错是「以为在递给 A，其实递给了 B」。
+        // relay 的口径和 send 不同：**活着的子代理正是它要递的对象**（同树递话），只挡冷掉的。
+        const archInfo = await readArchived();
+        const fromTarget = await describeTarget(ctx, fromId, { archivedInfo: archInfo, kindOf });
+        const toTarget = await describeTarget(ctx, toId, { archivedInfo: archInfo, kindOf });
+        const check = deliveryCheck(toTarget, { mode: 'relay' });
+        if (!check.ok) {
           return {
-            summary: `✗ 目标已归档：${toId}\n  归档会话不投递；先 unarchive 再 relay。`,
+            summary:
+              `✗ 不 relay：${check.why}\n` +
+              `  目标：${labelTarget(toTarget)}\n  ${toId}${toTarget.error ? `\n  ${toTarget.error}` : ''}`,
+          };
+        }
+        if (fromTarget.kind === 'unknown') {
+          return {
+            summary:
+              `✗ 不 relay：读不到来源会话 ${fromId}\n` +
+              `  ${fromTarget.error || '没有这条会话'}\n` +
+              '  来源读不到，就不知道要递的是谁的哪句话 —— 不猜。',
           };
         }
 
@@ -1405,7 +1968,7 @@ export function apply(ctx, config = {}) {
 
         // 3) 投递
         const note = String(args?.note ?? '').trim();
-        const body = `${note ? `${note}\n\n` : ''}[另一个会话的回答]\n${clip(last, 1200)}`;
+        const body = `${note ? `${note}\n\n` : ''}[另一个汐儿的回答]\n${clip(last, 1200)}`;
 
         // ⚠️ 先判路，别硬走续体：
         //   · 目标与我在同一棵 subagent 树 → sendMessage（续体路径）
@@ -1413,20 +1976,45 @@ export function apply(ctx, config = {}) {
         //     "has no supported continuation state and cannot be resumed"
         //     这时改用 sessionController 的 queue 路径（跟 bridge_send 同一条）。
         let sameTree = false;
+        // R7 降级：老内核的 subagents 服务没有 rootOf，树**判不出来**。
+        // 判不出来 ≠ 跨树 —— 以前一律折成 sameTree=false，结果同树的活子代理也递不了。
+        let treeUnknown = false;
         try {
           const agentsSvc = ctx.get('agents');
-          const targetAgent = agentsSvc?.get?.(toId);
-          if (targetAgent && typeof ctx.subagents?.rootOf === 'function') {
-            const rootHere = ctx.subagents.rootOf(parent);
-            const rootThere = ctx.subagents.rootOf(targetAgent);
-            sameTree = Boolean(rootHere && rootThere && rootHere.id === rootThere.id);
+          const targetAgent = typeof agentsSvc?.get === 'function' ? agentsSvc.get(toId) : null;
+          if (typeof agentsSvc?.get !== 'function') {
+            treeUnknown = true; // 连 agents 服务都没有：同样判不了树
+          } else if (targetAgent) {
+            if (typeof ctx.subagents?.rootOf === 'function') {
+              const rootHere = ctx.subagents.rootOf(parent);
+              const rootThere = ctx.subagents.rootOf(targetAgent);
+              sameTree = Boolean(rootHere && rootThere && rootHere.id === rootThere.id);
+            } else {
+              treeUnknown = true;
+            }
           }
         } catch {
           sameTree = false; // 判不出来就当普通会话，走安全的那条
         }
 
+        // ⚠️ 刀 2026-12-10 P1-1：README 与工具描述都写着「子代理只有同树能递」，
+        //    但代码以前没落这条 —— 跨树的活子代理会掉进 sc.prompt，摘要还谎称「普通会话」。
+        //    现在落死：跨树的子代理不 relay。同树的走上面 sendMessage；
+        //    跨树的要么让它自己 relay，要么递给人（会话）。
+        //    treeUnknown（没有 rootOf）**不走这条**：先按同树试一次续体，失败就报清楚，
+        //    绝不回头落进 sc.prompt（那正是 P1 的洞）。
+        if (!sameTree && !treeUnknown && toTarget.kind === 'subagent') {
+          return {
+            summary:
+              '✗ 不 relay：它是**跨树的子代理（手）**，不是同一棵 subagent 树里的同伴。\n' +
+              '  桥只给同树的子代理递话；跨树的话，要么让它自己 relay，要么递给人（会话）。\n' +
+              `  目标：${labelTarget(toTarget)}`,
+          };
+        }
+
         let delivered;
-        if (sameTree) {
+        let treeRisk = '';
+        if (sameTree || (treeUnknown && toTarget.kind === 'subagent')) {
           try {
             const messageId = await ctx.subagents.sendMessage(
               parent,
@@ -1435,6 +2023,11 @@ export function apply(ctx, config = {}) {
               { signal },
             );
             delivered = `messageId=${messageId}`;
+            if (treeUnknown) {
+              treeRisk =
+                '\n  ⚠ 这个内核没有 subagents.rootOf，判不了它和我在不在同一棵树；' +
+                '我按同树递了。若它其实属于另一棵树，这句可能没到（不会伪造送达）。';
+            }
             recordDelivered({
               sid: toId,
               kind: 'relay',
@@ -1443,8 +2036,29 @@ export function apply(ctx, config = {}) {
               preview: body,
             });
           } catch (e) {
-            // 同树投递失败（目标状态变了 / 受限）→ 降级入队，别让这半句凭空消失
-            const q = enqueueFor(toId, body, 'relay');
+            // 老内核判不了树：**不许**降级入队 —— 队列最终走 sc.prompt，
+            // 正是 P1-1 那个「跨树的话掉进普通会话路径」的洞。记死信，报清楚。
+            if (treeUnknown) {
+              deadLetter(
+                toId,
+                { id: `unknown-tree-${Date.now().toString(36)}`, kind: 'relay', attempts: 0, body },
+                e,
+              );
+              return {
+                summary:
+                  '✗ 不 relay：判不了它和我在不在同一棵 subagent 树（内核没有 subagents.rootOf），\n' +
+                  `  按同树续体试了一次也失败：${String(e?.message ?? e).slice(0, 120)}\n` +
+                  '  已记 dead.jsonl，没有转投普通会话路径（宁可没送到，也不塞错地方）。\n' +
+                  `  目标：${labelTarget(toTarget)}`,
+              };
+            }
+            // 同树投递失败（目标状态变了 / 受限）→ 降级入队，别让这半句凭空消失。
+            // 刀 P2-3：降级这条路以前没有 requestId（sendMessage 的落账用的是常量）。
+            // 这里铸一个**属于这条 queue item 的**幂等键：它自己的重试可以复用。
+            const fallbackRid = `bridge-relay-fb-${Date.now().toString(36)}-${Math.random()
+              .toString(36)
+              .slice(2, 6)}`;
+            const q = enqueueFor(toId, body, 'relay', fallbackRid);
             recordDelivered({
               sid: toId,
               kind: 'relay',
@@ -1461,17 +2075,8 @@ export function apply(ctx, config = {}) {
           const sc = ctx.get('sessionController');
           if (!sc) throw new Error('没有 sessionController —— 普通会话这条路投不出去');
 
-          // 投递前探一下目标读不读得到（已删除 / 不可达的，inspectSession 会抛）
-          try {
-            await ctx.sessionQuery.inspectSession(toId, (s) => Boolean(s?.header));
-          } catch (e) {
-            return {
-              summary:
-                `✗ 目标不可投：${toId}\n` +
-                `  ${String(e?.message ?? e).slice(0, 160)}\n` +
-                `  桥不往读不到的会话里投。`,
-            };
-          }
+          // 「读不读得到」上面 describeTarget(toTarget) 已经查过了（kind 能认出来就说明 header 读到了），
+          // 这里不再重查一遍 —— 多一次 RPC，而且拿的是另一套判据（刀 P2-4）。
 
           let st;
           try {
@@ -1542,7 +2147,8 @@ export function apply(ctx, config = {}) {
             delivered = '经 sessionController 投递（普通会话，非续体）';
           } catch (e) {
             // 直投抛错 = 话没送到。入队重试 + 落账，别无声丢。
-            const q = enqueueFor(toId, body, 'relay');
+            // 同一个 requestId 进队列（幂等键）：内核已受理但调用端抛错时，重投不会变成两遍。
+            const q = enqueueFor(toId, body, 'relay', requestId);
             recordDelivered({
               sid: toId,
               kind: 'relay',
@@ -1561,7 +2167,9 @@ export function apply(ctx, config = {}) {
         const rawWait = Number(args?.wait_ms);
         const waitMs = Number.isFinite(rawWait) ? Math.min(120000, Math.max(0, Math.round(rawWait))) : 0;
         if (waitMs <= 0) {
-          return { summary: `已把 ${fromId} 的回答投给 ${toId}（${delivered}）。用 bridge_read 看回音。` };
+          return {
+            summary: `已把「${labelTarget(fromTarget)}」的最后回答投给「${labelTarget(toTarget)}」（${delivered}）。用 bridge_read 看回音。${treeRisk}`,
+          };
         }
 
         const deadline = Date.now() + waitMs;
@@ -1571,12 +2179,12 @@ export function apply(ctx, config = {}) {
           const turns = assistantOf(await ctx.sessionQuery.readSurface(toId));
           if (turns.length > beforeCount) {
             return {
-              summary: `已投递，并收到回音（${toId}）：\n${clip(turns[turns.length - 1], 600)}`,
+              summary: `已投递，并收到「${labelTarget(toTarget)}」的回音：\n${clip(turns[turns.length - 1], 600)}${treeRisk}`,
             };
           }
         }
         return {
-          summary: `已投递（${delivered}），但 ${waitMs}ms 内没等到新回答。用 bridge_read 再看。`,
+          summary: `已投给「${labelTarget(toTarget)}」（${delivered}），但 ${waitMs}ms 内没等到新回答。用 bridge_read 再看。${treeRisk}`,
         };
       },
       presentCall: () => ({ card: 'generic', title: 'Relay between sessions', kind: 'other' }),
@@ -1648,6 +2256,27 @@ export function apply(ctx, config = {}) {
           }
         } catch { /* 退回短 id */ }
 
+        // 类型标记（P2）：子代理也是「会话」，光列「标题（短id）」会让人以为这是 N 个「我」。
+        // 为什么用**一次 listSessions** 建 id→kind 映射，而不是每个 id 各打一次 inspectSession：
+        //   · inspect 是逐条 RPC，最多 9 个 id 就是 9 次；listSessions 一次就够。
+        //   · listSessions 返回的 header 正是 kindOfSession 的判据（origin==='subagent'、
+        //     bridge-probe- 前缀 / 配置里的 probeSlots），判据一条没变，只是拿来复用。
+        // 读不到就整张映射留空 → 下面不标类型；类型是装饰，不该把整份汇总拖死。
+        const kindById = new Map();
+        try {
+          if (typeof ctx.sessionQuery?.listSessions === 'function') {
+            for (const rec of (await ctx.sessionQuery.listSessions()) ?? []) {
+              const hid = rec?.header?.id;
+              if (hid) kindById.set(String(hid), kindOf(rec.header));
+            }
+          }
+        } catch { /* 读不到就不标类型 */ }
+        /** 「标题（短id）· 子代理」——只有手和探针才加尾巴，会话保持原样。 */
+        const labelWithKind = (a) => {
+          const k = kindById.get(String(a?.id ?? ''));
+          return k === 'subagent' || k === 'probe' ? `${labelOf(a)} · ${KIND_LABEL[k]}` : labelOf(a);
+        };
+
         const answers = [];
         // 读不到的会话（已删除 / 不可投）记成「缺席」，不让它把整份汇总拖死。
         // DISCUSS 协议里缺席是正常结局，主脑要的正是「谁没交卷」。
@@ -1711,7 +2340,12 @@ export function apply(ctx, config = {}) {
         if (dupCount > 0) lines.push(`（去掉了 ${dupCount} 个重复 id）`);
         // 开头只报清单，正文留给下面的共识/分歧。
         // 不然全分歧时同一段话会重复列两遍，白烧 token —— 跟「别把主脑撑爆」正好相反。
-        usable.forEach((a, i) => lines.push(`${i + 1}. ${labelOf(a)}（${a.chars} 字）`));
+        usable.forEach((a, i) => lines.push(`${i + 1}. ${labelWithKind(a)}（${a.chars} 字）`));
+        // 同一张映射顺手给出「几份来自手」——零额外 RPC，主脑一眼能看出这不是 N 个「我」。
+        const handCount = usable.filter((a) => kindById.get(String(a.id)) === 'subagent').length;
+        if (handCount) {
+          lines.push(`（其中 ${handCount} 份来自子代理（手）—— 一次性的手，跑完就收，不是另一个我）`);
+        }
 
         const shared = groups.filter((g) => g.length >= 2);
         const alone = groups.filter((g) => g.length === 1);
@@ -1721,14 +2355,14 @@ export function apply(ctx, config = {}) {
           shared.forEach((g) => {
             const isRisky = risky(g);
             const warn = isRisky ? '  ⚠ 组内否定词不一致，可能其实是相反意见，请复核' : '';
-            lines.push(`· ${g.length} 份 ${g.map(labelOf).join(' / ')}：${clip(g[0].full, maxChars)}${warn}`);
+            lines.push(`· ${g.length} 份 ${g.map(labelWithKind).join(' / ')}：${clip(g[0].full, maxChars)}${warn}`);
             // 2026-11-28 审计：⚠ 只喊一声没用——分歧常常压在「结论」那句，而正文被
             // max_chars 截掉了，读的人看不见到底哪里相反。
             // 2026-11-29 复核：只在 risky 时补结尾不够——「两边都有『不』」的漏报会连
             // 结尾一起吞掉（正文只剩相同的前缀）。所以**共识组一律**给每份的结尾一句：
             // 结尾 60 字比 ⚠ 更可靠，而且不需要先判定 risky 才生效。
             if (g.length >= 2) {
-              g.forEach((m) => lines.push(`    · ${labelOf(m)} 结尾：…${String(m.full).slice(-60)}`));
+              g.forEach((m) => lines.push(`    · ${labelWithKind(m)} 结尾：…${String(m.full).slice(-60)}`));
             }
           });
         }
@@ -1736,11 +2370,11 @@ export function apply(ctx, config = {}) {
           lines.push('', '分歧（各自独立）：');
           alone.forEach((g) => {
             const m = g[0];
-            lines.push(`· ${labelOf(m)}：${m.text}`);
+            lines.push(`· ${labelWithKind(m)}：${m.text}`);
             // 2026-11-29 砚儿复核：结尾 60 字只补给了共识组 —— 分歧组同样会被 max_chars
             // 截掉结论，同一个坑在两处。截断过就补结尾。
             if (String(m.full).length > maxChars) {
-              lines.push(`    · ${labelOf(m)} 结尾：…${String(m.full).slice(-60)}`);
+              lines.push(`    · ${labelWithKind(m)} 结尾：…${String(m.full).slice(-60)}`);
             }
           });
         }
@@ -1818,6 +2452,8 @@ export function apply(ctx, config = {}) {
           if (!task) throw new Error('add 需要 task');
 
           // owner 必须带类型，不许裸着进来
+          // ⚠️ 故意**不校验** owner 存不存在（尤其 owner_kind=session）：plan 是 scratchpad，
+          //    允许先记一个还没创建的 id（先排活、后开会话）。现状只在 list 时尽力标注。
           const owner = String(args?.owner ?? '').trim();
           const ownerKind = String(args?.owner_kind ?? '').trim();
           if (owner && !OWNER_KINDS.includes(ownerKind)) {
@@ -1880,7 +2516,7 @@ export function apply(ctx, config = {}) {
           if (!item) throw new Error(`没有 ${id} 这个任务`);
 
           // ⚠️ 先全部校验，一个不过就一个都不改。
-          // 外部复核 v0.7.1 复核抓到的「报错了却已经改了一半」就是原来的写法：
+          // 豆包 v0.7.1 复核抓到的「报错了却已经改了一半」就是原来的写法：
           // status / owner / note / task 先落盘了，最后才查 deps 成环，一抛错，前面全白改。
           let nextStatus = item.status;
           let nextOwner = item.owner;
@@ -1980,7 +2616,7 @@ export function apply(ctx, config = {}) {
         if (action === 'remove') {
           const id = String(args?.id ?? '').trim();
           if (!PLANS.has(id)) throw new Error(`没有 ${id} 这个任务`);
-          // 外部复核 v0.7 复核 A3：删掉还在被依赖的任务，依赖方会永久卡死且一声不吭。
+          // 豆包 v0.7 复核 A3：删掉还在被依赖的任务，依赖方会永久卡死且一声不吭。
           // 宁愿拒绝，也不留一个看不见的死结。
           const dependents = [...PLANS.values()].filter((r) => r.deps.includes(id));
           if (dependents.length) {
@@ -2118,9 +2754,46 @@ export function apply(ctx, config = {}) {
           (a, b) => weight[a.status] - weight[b.status] || a.createdAt - b.createdAt,
         );
 
+        // ── owner 现状（只标能读到的，故意不做硬校验）──
+        // plan 是 scratchpad：允许先记一个**还没创建**的会话 id（先排活、后开会话是正常用法），
+        // 所以 add / update 时绝不校验 owner 存不存在 —— 那会把「记未来」变成写不进去。
+        // 这里只在 list 时尽力补一句现状：
+        //   · 读得到 header 且已归档      → 「该 owner 现在已归档」
+        //   · 读得到 header 但不是会话    → 「该 owner 现在不是会话（子代理/探针）」
+        //   · 读不到（还没建 / 服务坏了） → 静默。噪音不该盖过看板本身。
+        const ownerNotes = new Map();
+        const ownerIds = [
+          ...new Set(rows.filter((r) => r.owner && r.owner_kind === 'session').map((r) => r.owner)),
+        ];
+        if (ownerIds.length) {
+          const archInfo = await readArchived();
+          await Promise.all(
+            ownerIds.map(async (oid) => {
+              let header;
+              try {
+                header = await ctx.sessionQuery.inspectSession(oid, (s) => s?.header ?? null);
+              } catch {
+                return; // 读不到 → 静默（多半是还没创建）
+              }
+              if (!header) return;
+              if (archInfo.ids?.has?.(oid)) {
+                ownerNotes.set(oid, '该 owner 现在已归档');
+                return;
+              }
+              const k = kindOf(header);
+              if (k !== 'session' && k !== 'unknown') {
+                ownerNotes.set(oid, `该 owner 现在不是会话（${KIND_LABEL[k] ?? k}）`);
+              }
+            }),
+          );
+        }
+
         const lines = [`共 ${rows.length} 个任务：`];
         for (const r of rows) {
-          const owner = r.owner ? ` · ${r.owner_kind}:${r.owner}` : ' · (未指派)';
+          const ownerNow = ownerNotes.get(r.owner);
+          const owner = r.owner
+            ? ` · ${r.owner_kind}:${r.owner}${ownerNow ? ` ⚠ ${ownerNow}` : ''}`
+            : ' · (未指派)';
           const deps = r.deps.length ? ` · 依赖 ${r.deps.join(',')}` : '';
           const note = r.note ? ` · ${clip(r.note, 40)}` : '';
           lines.push(`[${r.status.padEnd(7)}] ${r.id} ${clip(r.task, 50)}${owner}${deps}${note}`);
@@ -2130,7 +2803,7 @@ export function apply(ctx, config = {}) {
         for (const r of rows) counts[r.status] = (counts[r.status] ?? 0) + 1;
         lines.push('', `统计：${Object.entries(counts).map(([k, v]) => `${k}=${v}`).join('  ')}`);
 
-        // ready 分三段（外部复核 v0.7 复核 B）：
+        // ready 分三段（豆包 v0.7 复核 B）：
         // 「依赖失效」和「依赖没做完」是两件事，以前都算成「没完成」，会让任务永久卡死还不吭声。
         const ready = [];
         const broken = [];
@@ -2229,7 +2902,7 @@ export function apply(ctx, config = {}) {
           const presetsSvc = ctx.get('agentPresets');
           let presetId = null;
           let presetErr = '';
-          let origin = '';
+          let obsHeader = null;
           let obs;
 
           // ⚠️ observeSession 返回的是 **caller-owned lease** —— 必须释放。
@@ -2237,8 +2910,8 @@ export function apply(ctx, config = {}) {
           // 这和 v0.8.0 那次「探针拉起来收不回去」是同一类错：拿了别人的东西不还。
           try {
             obs = await ctx.sessionQuery.observeSession(target, { signal: ac.signal });
-            presetId = obs?.header?.agentPreset ?? null;
-            origin = obs?.header?.origin ?? '';
+            obsHeader = obs?.header ?? null;
+            presetId = obsHeader?.agentPreset ?? null;
           } catch (err) {
             presetErr = err?.message ?? String(err);
           } finally {
@@ -2250,9 +2923,26 @@ export function apply(ctx, config = {}) {
           }
           if (!presetsSvc && !presetErr) presetErr = '没有 agentPresets 服务';
 
-          // 子代理会话是「手」，不是「另一个我」—— 绝不当顶层自我拉起来。
-          if (origin === 'subagent') {
-            throw new Error(`${target} 是子代理会话（origin=subagent），不是顶层自我，不拉它。`);
+          // ⚠️ 刀 P2-5：读不到 header 就是「认不出它是什么」——不许 fail-open 往下 resume。
+          //    以前这里只把错记进 presetErr，接着 origin 是空串、origin==='subagent' 不成立，照样拉起来。
+          if (!obsHeader) {
+            throw new Error(
+              `读不到 ${target} 的 header（${presetErr || 'observeSession 没返回 header'}）—— 认不出它是什么，不拉。`,
+            );
+          }
+
+          // 子代理会话是「手」，不是「另一个我」；探针槽位也不是会话（和 plan_run 齐口径）。
+          // 判据用 kindOf：它认得配置里的自定义 probeSlots，不只看前缀（刀 P1-1）。
+          // ⚠️ 只对**人点名要拉的那个会话**判：不给 session_id 时下面自己造的临时探针
+          //    本来就该叫 bridge-probe-*，不能被自己的判据挡掉。
+          if (wanted) {
+            const targetKind = kindOf(obsHeader);
+            if (targetKind === 'subagent') {
+              throw new Error(`${target} 是子代理会话（origin=subagent），不是顶层自我，不拉它。`);
+            }
+            if (targetKind === 'probe') {
+              throw new Error(`${target} 是探针槽位，不是真会话 —— 要投探针请用 bridge_probe_turn。`);
+            }
           }
 
           // 双保险：agents / sessions 两边都查一遍，别留 live 窗口
@@ -2425,6 +3115,7 @@ export function apply(ctx, config = {}) {
           //    ⚠️ meta.cwd 必须给：不给的话这条 session 在 workspace 维度上是「无主」的，
           //    sessionController 会直接判 session not found —— v0.8.6 第一跑就死在这。
           const wdSvc = ctx.get('workingDirectory');
+          // 兜底用进程 cwd，不写死开发机路径（发布卫生：源码里不留本机路径）。
           const cwd = wdSvc?.defaultDirectory ?? process.cwd();
           const presetsSvc = ctx.get('agentPresets');
           const modelSvc = ctx.get('agentDefaultModel');
@@ -2781,10 +3472,11 @@ export function apply(ctx, config = {}) {
           if (!obs?.header) return refuse('没有这条会话（observeSession 读不到 header）');
           const header = obs.header;
 
-          if (header.origin === 'subagent') {
+          if (kindOf(header) === 'subagent') {
             return refuse('它是子代理会话（手），不是另一个我');
           }
-          if (target.startsWith('bridge-probe-')) {
+          // 探针按配置认（自定义 probeSlots 也认得出），不只看 bridge-probe- 前缀
+          if (kindOf(header) === 'probe') {
             return refuse('它是探针，不是真会话');
           }
 
@@ -2999,6 +3691,21 @@ export function apply(ctx, config = {}) {
       log(false, msg);
       return msg;
     }
+    // ⚠️ 最后一道闸（v0.9）：这里是所有「冷唤醒」的必经之路。
+    //    子代理（手）和探针槽位**绝不**借这条路长成会话 —— bridge_wake / plan_run 早就拒，
+    //    以前 send / relay 却漏了，冷掉的手一投就被 resume 起来，变成个来历不明的「我」。
+    const kind = kindOf(header);
+    if (kind !== 'session') {
+      const msg =
+        kind === 'subagent'
+          ? '它是子代理（手），跑完已 dispose —— 不把冷掉的手复活成会话'
+          : kind === 'probe'
+            ? '它是探针槽位，不是真会话'
+            : '读不到它的 header，认不出是什么 —— 不猜着唤醒';
+      log(false, msg, { preset: header?.agentPreset ?? null });
+      return msg;
+    }
+
     const preset = header?.agentPreset;
     if (!preset) {
       log(false, 'fail: 会话没有记录 agentPreset', { cwd: header?.cwd ?? null });
@@ -3031,7 +3738,7 @@ export function apply(ctx, config = {}) {
   // 三条护栏：
   //   · DRAINING 在飞标记 —— 两个 idle 事件挨近时只放一个进来，防重入双投
   //   · 每次 shift 都吃返回值 —— 不用过期引用，防「q1 投两次、q2 被吃」
-  //   · 重试 3 次进死信 —— 不静默丢弃
+  //   · 重试到 config.queueMaxAttempts（默认 3）进死信 —— 不静默丢弃
   const drainQueue = async (sid) => {
     if (DRAINING.has(sid)) return; // 已经有人在 drain 这个会话
     DRAINING.add(sid);
@@ -3039,7 +3746,7 @@ export function apply(ctx, config = {}) {
       const sc = ctx.get('sessionController');
       if (!sc) return;
       for (;;) {
-        sweepExpiredQueues(); // 挂太久的先进死信
+        sweepExpiredQueues(queueTtlMs); // 挂太久的先进死信（TTL 来自 config.queueTtlMs）
         if (!queueOf(sid).length) return;
 
         let st;
@@ -3054,9 +3761,31 @@ export function apply(ctx, config = {}) {
         const item = shiftQueue(sid); // ← 吃返回值，别用旧引用
         if (!item) return;
 
-        const requestId = `bridge-${item.kind}-${Date.now().toString(36)}-${Math.random()
-          .toString(36)
-          .slice(2, 6)}`;
+        // ⚠️ 刀 P2-2：排队是「投递被推迟」，不是「投递被批准」。
+        //    排队到真投之间可能过了 30 分钟：它可能被归档、被当成探针、甚至根本不是会话了。
+        //    所以真投之前再认一次人 —— 不通过就进死信，写清原因，绝不闷头投。
+        try {
+          const queued = await describeTarget(ctx, sid, { kindOf });
+          const chk = deliveryCheck(queued, { mode: item.kind === 'relay' ? 'relay' : 'send' });
+          if (!chk.ok) {
+            deadLetter(sid, item, new Error(`排队后再认人没过：${chk.why}`));
+            continue; // 这一条作废，后面还有的话接着判
+          }
+        } catch (e) {
+          // 认人本身抛了（不是「拒绝」）—— 别把话丢了，记死信让人能查
+          deadLetter(sid, item, new Error(`排队后再认人时出错：${String(e?.message ?? e).slice(0, 120)}`));
+          continue;
+        }
+
+        // requestId 不在这里铸：入队时（enqueueFor）就铸好了，重试用同一个 —— 幂等键
+        // 刀 P2-3：正常路径只可能是 enqueueFor 写进来的（一定有 requestId）；
+        // 但热重载留下的旧队列 / 将来有人直接 push PENDING 时可能是 undefined —— 兜一下，
+        // 别让一条 undefined 的 prompt 把内核幂等弄成「每次都算新请求」。
+        const requestId =
+          item.requestId ??
+          `bridge-${item.kind}-${Date.now().toString(36)}-${Math.random()
+            .toString(36)
+            .slice(2, 6)}`;
 
         try {
           await sc.prompt(
@@ -3079,14 +3808,14 @@ export function apply(ctx, config = {}) {
           }); // 硬证据：真投出去了
         } catch (e) {
           item.attempts += 1;
-          if (item.attempts < 3) {
+          if (item.attempts < queueMaxAttempts) {
             requeueFront(sid, item);
             // 漏事件兜底：挂个短定时器重试，不干等下一个 idle
             setTimeout(() => {
               void drainQueue(sid);
             }, 2000);
           } else {
-            deadLetter(sid, item, e); // 三次都不行 → 死信，别静默丢
+            deadLetter(sid, item, e); // 到上限（config.queueMaxAttempts，默认 3）→ 死信，别静默丢
           }
           return;
         }
@@ -3136,43 +3865,30 @@ export function apply(ctx, config = {}) {
     let panelInflight = null; // 并发去重：同一时刻只算一遍，别两个请求各跑 14 秒
     const PANEL_TTL_MS = 30 * 1000;
 
-    const computeSnapshot = async () => {
+    // store=false 给 /__bridge/diag 用：走同一份计算、但不写面板缓存
+    // （计时口只读，不该顺手改面板的 30 秒缓存节拍）。
+    const computeSnapshot = async ({ store = true } = {}) => {
       const ids = readRoster();
       const inRoster = new Set(ids);
       let sessions = [];
       let failReason = '';
+      let warn = '';
       try {
-        // 已归档会话不列、更不读标题。
-        // ⚠️ 这里必须内联，不能调 effect 里的 readArchived：mountPanelRoute 在 apply 直接作用域，
-        //    与 ctx.effect 回调不同层，调它会 ReferenceError 并被外层 catch 吞成空列表。
-        const archived = new Set();
-        try {
-          const ws = ctx.get('workspaceRegistry');
-          if (ws && typeof ws.archivedSessionMetadata === 'function') {
-            const res = await ws.archivedSessionMetadata();
-            const items = Array.isArray(res?.items) ? res.items : [];
-            for (const it of items) if (it?.sessionId) archived.add(it.sessionId);
-          }
-        } catch {
-          /* 归档状态读不到就不过滤，跟 bridge_list 一致 */
+        // 已归档会话不列、更不读标题。用模块级 readArchivedInfo —— 三态：
+        // 读不到（known=false）时不过滤，但把原因作为 warning 带给面板，别让人以为「就是没有会话」。
+        // ⚠️ 这条只进 warning、不进 error：它不该让整份 snapshot 停止缓存（否则面板每 30 秒重算 14 秒）。
+        const archInfo = await readArchivedInfo(ctx);
+        const archived = archInfo.ids ?? new Set();
+        if (archInfo.known === false) {
+          warn = `归档状态读不到（${archInfo.why || '原因不明'}）—— 列表可能混着已归档会话`;
         }
         const all = (await ctx.sessionQuery.listSessions()).filter(
-          (r) =>
-            r.header?.origin !== 'subagent' &&
-            !String(r.header?.id ?? '').startsWith('bridge-probe-') &&
-            !archived.has(r.header?.id),
+          (r) => kindOf(r.header) === 'session' && !archived.has(r.header?.id),
         );
         const heads = all.slice(0, 80);
-        const titleMap = new Map();
-        try {
-          const observed = await ctx.sessionQuery.readTitleSnapshots(heads.map((r) => r.header.id));
-          for (const item of observed) {
-            const t = item?.status === 'fulfilled' ? item.value?.title?.title : '';
-            if (t) titleMap.set(item.sessionId, t);
-          }
-        } catch {
-          /* 标题读不到就给空串，不影响面板 */
-        }
+        // R5：标题先走零 I/O 的投影缓存（fresh=1 从 ~17 s 降到 ~1.5 s）；
+        // 缓存没行的才批量回退读日志，行为与改前同源。
+        const titleMap = await readTitles(ctx, heads.map((r) => r.header));
         sessions = heads.map((r) => ({
           id: r.header.id,
           title: titleMap.get(r.header.id) || '',
@@ -3185,10 +3901,11 @@ export function apply(ctx, config = {}) {
         failReason = String((e && e.message) || e || '未知错误');
       }
       const data = { ok: true, roster: ids, sessions, file: ROSTER_FILE };
+      if (warn) data.warning = warn;
       if (failReason) {
         data.error = failReason;
         // 失败结果不写缓存：否则一次失败会让面板 30 秒都在喊错，且期间不自动重试
-      } else {
+      } else if (store) {
         panelCache = { at: Date.now(), data };
       }
       return data;
@@ -3208,7 +3925,97 @@ export function apply(ctx, config = {}) {
       }
     };
 
-    return server.register({
+    // ── 量尺：/__bridge/diag ─────────────────────────────────────────
+    // 性能判据（bridge_list ≤1.5s、bridge_target ≤1.0s）以前没有测量口径 ——
+    // 工具调用没有耗时出口。这条路由就是那个出口：**只读**，走真实代码路径
+    // （readTitles / readArchivedInfo / describeTarget / computeSnapshot 原函数），
+    // 不 resume、不写账、不改面板行为、不进工具表（不占模型上下文）。
+    const runDiag = async (sessionId) => {
+      const steps = [];
+      /** 计一段：真跑 fn，把 ms 记进 steps，原样返回结果。抛错也让这一步留下读数。 */
+      const timed = async (stepName, fn) => {
+        const t0 = performance.now();
+        try {
+          return await fn();
+        } finally {
+          steps.push({ name: stepName, ms: Math.round((performance.now() - t0) * 100) / 100 });
+        }
+      };
+      const msOf = (n) => steps.find((s) => s.name === n)?.ms ?? 0;
+
+      let records = [];
+      await timed('list.sessions', async () => {
+        records = (await ctx.sessionQuery.listSessions()) ?? [];
+      });
+      let archInfo = { known: true, ids: null };
+      await timed('list.archived', async () => {
+        archInfo = await readArchivedInfo(ctx);
+      });
+      let titleMap = new Map();
+      await timed('list.titles', async () => {
+        // 和 bridge_list / 面板同一份标题逻辑：先查投影缓存，缺的批量回退
+        const headers = records.map((r) => r?.header).filter((h) => h && h.id);
+        titleMap = await readTitles(ctx, headers);
+      });
+      // list.total = 上面三段之和，**不含** JSON 序列化（seq 化是宿主的事，不该算进判据）
+      const totalMs =
+        Math.round((msOf('list.sessions') + msOf('list.archived') + msOf('list.titles')) * 100) / 100;
+      steps.push({ name: 'list.total', ms: totalMs });
+
+      // 认人：?session_id= 优先；没给就取列表第一条（归档的不挑，取样只为有 id 可量）
+      const archived = archInfo?.ids ?? new Set();
+      const wanted = String(sessionId ?? '').trim();
+      const fallback = records.find((r) => {
+        const id = r?.header?.id;
+        return id && kindOf(r.header) === 'session' && !archived.has(id);
+      });
+      const targetId = wanted || String(fallback?.header?.id ?? records[0]?.header?.id ?? '');
+      const target = await timed('target.resolve', () => describeTarget(ctx, targetId, { kindOf }));
+
+      await timed('panel.render', () => computeSnapshot({ store: false }));
+
+      return {
+        ok: true,
+        at: new Date().toISOString(),
+        steps,
+        verdict: {
+          bridgeListMs: msOf('list.total'),
+          bridgeTargetMs: msOf('target.resolve'),
+        },
+        // 取样信息：判据数字要能复现（量的是哪个会话、读了几条标题）
+        probe: { sessionId: targetId, sessions: records.length, titles: titleMap.size, kind: target?.kind ?? 'unknown' },
+      };
+    };
+
+    const offDiag = server.register({
+      kind: 'exact',
+      path: '/__bridge/diag',
+      handler: async (req, res) => {
+        const send = (data, status = 200) => {
+          res.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          });
+          res.end(JSON.stringify(data));
+        };
+        if (req.method !== 'GET') {
+          res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' });
+          res.end('method not allowed');
+          return;
+        }
+        const qs = String(req.url ?? '');
+        const m = /[?&]session_id=([^&]+)/.exec(qs);
+        const sessionId = m ? decodeURIComponent(m[1]) : '';
+        try {
+          return send(await runDiag(sessionId));
+        } catch (e) {
+          // 出错也回 200 + {ok:false}：量尺炸了不该让人以为路由挂了
+          return send({ ok: false, error: String(e?.message ?? e).slice(0, 300) });
+        }
+      },
+    });
+
+    const offPanel = server.register({
       kind: 'exact',
       path: '/__bridge/panel',
       // ⚠️ 不能用 resource：宿主对 resource 路由只放行 GET/HEAD，其它方法一律 405
@@ -3248,7 +4055,28 @@ export function apply(ctx, config = {}) {
 
           if (action === 'add') {
             if (!sid) return send({ ok: false, error: 'sessionId required' }, 400);
-            if (!ids.includes(sid)) ids.push(sid);
+            if (!ids.includes(sid)) {
+              // ⚠️ 刀 P2-3：面板这条路以前直接 push，跟工具那头两套口径。
+              //    名单只收「可长期调用的会话」——手、探针、归档的、抄错的都不进。
+              const d = await describeTarget(ctx, sid, { kindOf });
+              if (d.kind !== 'session') {
+                const why =
+                  d.kind === 'subagent'
+                    ? '它是子代理（手），跑完就 dispose'
+                    : d.kind === 'probe'
+                      ? '它是探针槽位，不是会话'
+                      : `认不出这条会话（${d.error || '没有这条'}）`;
+                return send({ ok: false, error: `不加入：${why}` }, 400);
+              }
+              if (!d.archivedKnown) {
+                return send(
+                  { ok: false, error: `不加入：归档状态读不到（${d.archivedWhy || '原因不明'}）` },
+                  400,
+                );
+              }
+              if (d.archived) return send({ ok: false, error: '不加入：它已归档，先 unarchive' }, 400);
+              ids.push(sid);
+            }
           } else if (action === 'remove') {
             if (!sid) return send({ ok: false, error: 'sessionId required' }, 400);
             ids = ids.filter((x) => x !== sid);
@@ -3268,6 +4096,16 @@ export function apply(ctx, config = {}) {
       },
     });
 
+    // 两条路由一把卸载（ctx.effect 只认一个 disposer）
+    return () => {
+      for (const off of [offPanel, offDiag]) {
+        try {
+          if (typeof off === 'function') off();
+        } catch {
+          /* 卸载时忽略 */
+        }
+      }
+    };
   };
 
   // ⚠️ apply 执行时 webServer 常常还没上桌，此刻 register 会得到 404。

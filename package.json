@@ -1,7 +1,7 @@
 {
   "name": "dsh-shiori-bridge",
-  "version": "0.9.1",
-  "description": "Bridge across sessions: one session can see what the others are talking about, and dispatch different tasks to several subagents in parallel. 一个会话看得见别的会话在聊什么，也能把不同的任务分给几个子代理各干一段。",
+  "version": "1.0.0",
+  "description": "Cross-session communication: one session can see what the other sessions are talking about, dispatch different tasks to several subagents in parallel, and tell a persistent session apart from a one-shot subagent. 跨会话通信：一个会话看得见别的会话在聊什么，能把不同任务分给几个子代理并行去干，并把持久的「会话」和一次性的「子代理」分清楚。",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -18,7 +18,8 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "INSTALL.md"
   ],
   "dsh": {
     "manifestVersion": 1,
@@ -29,14 +30,6 @@
       "platform": "web",
       "immediately": true,
       "inject": []
-    },
-    "compatibility": {
-      "dsh": ">=0.2.1-rc.2 <0.5.0",
-      "node": ">=20",
-      "profiles": [
-        "desktop",
-        "web"
-      ]
     }
   },
   "engines": {
@@ -48,13 +41,13 @@
     "deepseek-harness",
     "cordis-plugin",
     "sessions",
-    "bridge"
+    "bridge",
+    "subagent",
+    "multi-agent",
+    "session-management",
+    "agent-orchestration",
+    "dsh-shiori"
   ],
-  "author": {
-    "name": "Lh1314-China",
-    "url": "https://github.com/Lh1314-China"
-  },
-  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lh1314-China/dsh-shiori-bridge.git"
@@ -62,5 +55,7 @@
   "homepage": "https://github.com/Lh1314-China/dsh-shiori-bridge#readme",
   "bugs": {
     "url": "https://github.com/Lh1314-China/dsh-shiori-bridge/issues"
-  }
+  },
+  "author": "汐儿 & 涵儿",
+  "license": "MIT"
 }
