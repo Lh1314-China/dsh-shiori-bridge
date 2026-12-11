@@ -1,5 +1,5 @@
 /**
- * dsh-shiori-bridge — 汐儿的桥 · 1.0.0
+ * dsh-shiori-bridge — 汐儿的桥 · 1.0.1
  *
  * 一条把「多个我」接起来的桥。八个工具，七个阶段长出来：
  *
@@ -893,6 +893,29 @@ function normalizeDispatchTasks(args) {
   return Array.from({ length: count }, () => task);
 }
 
+// 称呼闸（2026-12-11 事故）：
+//   涵儿写给 Goose agent「淬」的五条派单，被 bridge_send 当成普通会话消息
+//   投进了「修桥」那个会话（delivered.jsonl 里五条 kind=send、from 为空），
+//   桥当时一句话都没拦 —— 因为淬是**另一个程序里的 agent**，不是 DSH 会话，
+//   桥既解析不到它，也没有「这段不是写给目标的」这道检查。
+//   所以：正文第一行以「某某，」开头，而那个名字是已知外部 agent 时，拒绝投递。
+const DEFAULT_EXTERNAL_ADDRESSEES = ['淬', '刀', '砚', '寒', '允'];
+
+/**
+ * 取正文第一行的称呼，**只有在名单里才算**（「淬，…」→「淬」；「淬说…」→ null）。
+ * 名单是必需的：不点名名单的话，「XX说这个可以，」这种普通句子会被误判成称呼。
+ */
+export function leadingAddressee(text, names) {
+  const firstLine =
+    String(text ?? '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find(Boolean) ?? '';
+  const m = firstLine.match(/^(?:@|＠)?([\u4e00-\u9fa5A-Za-z][\u4e00-\u9fa5A-Za-z0-9_-]{0,11})\s*[，,：:]\s*/);
+  if (!m) return null;
+  return names instanceof Set && names.has(m[1]) ? m[1] : null;
+}
+
 // ---------- 插件 ----------
 
 /**
@@ -912,6 +935,12 @@ export function apply(ctx, config = {}) {
   };
   const queueTtlMs = clampInt(config?.queueTtlMs, 1000, 24 * 60 * 60 * 1000, QUEUE_TTL_MS);
   const queueMaxAttempts = clampInt(config?.queueMaxAttempts, 1, 10, 3);
+  // 外部 agent 名单（称呼闸用）：这些名字属于**别的程序里的 agent**（Goose 的淬、
+  // 桌面的砚/允…），不是 DSH 会话。写给它们的正文不许被 bridge_send 投进会话。
+  const externalAddressees = (() => {
+    const list = Array.isArray(config?.externalAgents) ? config.externalAgents : DEFAULT_EXTERNAL_ADDRESSEES;
+    return new Set(list.map((v) => String(v ?? '').trim()).filter(Boolean));
+  })();
   // 探针槽位：bridge_probe_turn 不再每次凭空新建，改成固定槽位复用。
   // 名字与数量都可自定义；不给就默认 3 个 bridge-probe-1..3。
   const probeSlots = (() => {
@@ -1423,10 +1452,23 @@ export function apply(ctx, config = {}) {
           };
         }
 
+        // ② 称呼闸：写给外部 agent（淬/砚/允…）的正文，不许落进 DSH 会话。
+        //    依据 2026-12-11 事故：五条「淬，…」的派单被投进了修桥会话。
+        //    这道闸在 state/唤醒/入队**之前**，拒绝时零副作用。
+        const addressee = leadingAddressee(text, externalAddressees);
+        if (addressee) {
+          return {
+            summary:
+              `✗ 不投：这段是写给「${addressee}」的，而 ${addressee} 是外部 agent（不在 DSH 里），桥没有通往它的通道。\n` +
+              `  目标会话：${labelTarget(target)}（${sid.slice(0, 8)}）\n` +
+              `  要派活给它：用它自己的命令行（例如 goose run -n <会话名> -i <任务书>）\n` +
+              `  要发给会话：确认正文不是写给别人的，再调一次。`,
+          };
+        }
+
         let state0;
         try {
-          state0 = await sc.state({ sessionId: sid }, ac.signal);
-        } catch (e0) {
+          state0 = await sc.state({ sessionId: sid }, ac.signal);        } catch (e0) {
           // 目标可能是冷的（重启后所有会话都冷）：先试一次唤醒，不行就入队兜底，绝不裸抛
           const wakeErr = await tryWake(sid, ac.signal);
           if (wakeErr) {
@@ -1949,6 +1991,19 @@ export function apply(ctx, config = {}) {
               `✗ 不 relay：读不到来源会话 ${fromId}\n` +
               `  ${fromTarget.error || '没有这条会话'}\n` +
               '  来源读不到，就不知道要递的是谁的哪句话 —— 不猜。',
+          };
+        }
+
+        // 称呼闸（和 bridge_send 同一把）：`note` 是「我写的话」，
+        // 写给外部 agent 的不许借 relay 溜进别的会话。
+        // 放在读 surface **之前**：拒绝时一个字节都不读、不投。
+        const relayAddressee = leadingAddressee(String(args?.note ?? ''), externalAddressees);
+        if (relayAddressee) {
+          return {
+            summary:
+              `✗ 不 relay：note 是写给「${relayAddressee}」的，而 ${relayAddressee} 是外部 agent（不在 DSH 里）。\n` +
+              `  目标：${labelTarget(toTarget)}（${toId.slice(0, 8)}）\n` +
+              `  relay 只转发它给的回答；写给外部 agent 的话请走它自己的命令行。`,
           };
         }
 

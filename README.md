@@ -177,6 +177,13 @@ defaultRead: 6    # bridge_read 默认回看几条
 - **0.9.0**：**会话 / 子代理分清**。`bridge_target` 投前认人；`bridge_list` 加 `kind`；
   send / relay / tryWake 补上「冷掉的手不复活」的闸；dispatch 回报改标 `subagent=`；
   名单不收子代理、探针、抄错的 id；`readArchivedSet` 收成一份（面板和工具不再各写一遍）
+- **1.0.1**：**称呼闸**（2026-12-11 事故）——
+  写给外部 agent 的话被当成会话消息投了出去。现场：五条「淬，…」的派单走了 `bridge_send`，
+  全部投进「修桥」那个会话（`delivered.jsonl` 五条 `kind=send`、`from` 空）。
+  淬是 Goose（另一个程序里的 agent），不是 DSH 会话；桥既解析不到它，也不检查「这段是写给谁的」。
+  现在：正文第一行以「某某，」开头且名字在外部名单（默认 淬 / 刀 / 砚 / 寒 / 允，可用 `config.externalAgents` 改）
+  → **`bridge_send` 和 `bridge_relay` 的 note 都直接拒绝**，且都在 `state`/读 surface/唤醒/入队**之前**，零副作用。
+  名单**必填**：不给名单就不判，避免「XX说这个可以，」被误判成称呼。测试 46 条（新增 `addressee-guard` 6 条）。
 - **1.0.0**：**收官版**。三条判据（性能强 / 运转顺 / 精准定位）全部达标：
   测试 **40 条全绿**；`bridgeList 905ms` / `bridgeTarget 446ms` / 面板 **0.84s**（基线 19.5s）；
   `dead.jsonl` 连续多轮 **0 新增**。发布卫生：源码不留本机路径、`README*` 备份移入 `_attic/`（npm 无条件打包 `README*`）、

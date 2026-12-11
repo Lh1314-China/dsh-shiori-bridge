@@ -1,6 +1,6 @@
 {
   "name": "dsh-shiori-bridge",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Cross-session communication: one session can see what the other sessions are talking about, dispatch different tasks to several subagents in parallel, and tell a persistent session apart from a one-shot subagent. 跨会话通信：一个会话看得见别的会话在聊什么，能把不同任务分给几个子代理并行去干，并把持久的「会话」和一次性的「子代理」分清楚。",
   "type": "module",
   "main": "./index.js",
