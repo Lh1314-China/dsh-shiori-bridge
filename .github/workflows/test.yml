@@ -25,4 +25,6 @@ jobs:
           node-version: 24
 
       - name: run tests
-        run: node --test tests/
+        # 显式列出测试文件：node 24 的 --test 不接受目录参数，
+        # `node --test tests/` 会当成模块路径 → Cannot find module '.../tests'（2026-12-11 实测）。
+        run: node --test tests/*.test.mjs
