@@ -1,4 +1,4 @@
-# 汐儿的桥 · dsh-shiori-bridge
+# 会话桥 · dsh-shiori-bridge
 
 跨会话的**桥**。让一个主脑会话看得见别的会话在聊什么，也能把活分出去、收回结果。
 
@@ -24,7 +24,7 @@
    以前这条路是漏的，冷掉的手会被 resume 成一个来历不明的「我」。
 3. **dispatch 的 childId 只是指针**：跑完就 dispose，之后不可再 send；要能反复对话，用会话。
 
-两条收口（0.9.1，只读复核刀挖出来的）：
+两条收口（0.9.1，只读复核挖出来的）：
 
 - **探针按配置认，不按名字猜**：`probeSlots` 可以自定义成任何名字，只看 `bridge-probe-` 前缀
   会把自定义槽位当成会话唤醒并投话。现在 `kindOf` 拿 `config.probeSlots` 派生出的集合一起判。
@@ -101,7 +101,7 @@
 
 ## 账本
 
-桥在 `~/.dsh/shiori-bridge/` 下留四本账（刀 2026-12-10 指出以前漏了一本、两处口径也不对）：
+桥在 `~/.dsh/shiori-bridge/` 下留四本账（复核 2026-12-10 指出以前漏了一本、两处口径也不对）：
 
 | 文件 | 什么时候写 |
 | --- | --- |
@@ -141,6 +141,8 @@ maxSessions: 9    # bridge_list 一次最多列几个
 defaultRead: 6    # bridge_read 默认回看几条
 ```
 
+可选配置：`externalAgents`（称呼闸的外部名单，默认空 = 不启用）、`probeSlots`、`queueTtlMs`、`queueMaxAttempts` 等。主脑默认**不写死**（初始为空，用 `bridge_roster main-set <会话 id>` 设置）。
+
 ## 客户端面板
 
 `client.js` 是左侧栏面板（`window.__ModuleLoader__` 加载，不是 Node 模块）：
@@ -169,6 +171,7 @@ defaultRead: 6    # bridge_read 默认回看几条
 
 ## 版本
 
+- **1.1.0**（2026-12-20）：默认图标换成新图（`icon.jpg` 512，侧栏图标同源内嵌）；元数据补齐 `engines` / `dsh.compatibility`；发布卫生清理（公开文件去内部称谓/代号、**默认主脑 id 改为空**、**称呼闸默认名单改为空**）；新增一键包配置 `oneclick.config.json`。称呼闸改为在 `config.externalAgents` 配置后才生效；工具与接口不变。
 - **0.1.0**：`bridge_list` / `bridge_read` / `bridge_rename`——先把「看」验出来
 - **0.2.x**：加 `bridge_dispatch`——同一任务并行分派，provider 自动挑、超时兜底、收尾清干净
 - **0.3.0**：`tasks[]`——从「派出去」到「派出去，而且各干各的活」
@@ -178,10 +181,10 @@ defaultRead: 6    # bridge_read 默认回看几条
   send / relay / tryWake 补上「冷掉的手不复活」的闸；dispatch 回报改标 `subagent=`；
   名单不收子代理、探针、抄错的 id；`readArchivedSet` 收成一份（面板和工具不再各写一遍）
 - **1.0.1**：**称呼闸**（2026-12-11 事故）——
-  写给外部 agent 的话被当成会话消息投了出去。现场：五条「淬，…」的派单走了 `bridge_send`，
+  写给外部 agent 的话被当成会话消息投了出去。现场：五条「某某，…」的派单走了 `bridge_send`，
   全部投进「修桥」那个会话（`delivered.jsonl` 五条 `kind=send`、`from` 空）。
-  淬是 Goose（另一个程序里的 agent），不是 DSH 会话；桥既解析不到它，也不检查「这段是写给谁的」。
-  现在：正文第一行以「某某，」开头且名字在外部名单（默认 淬 / 刀 / 砚 / 寒 / 允，可用 `config.externalAgents` 改）
+  对方是另一个程序里的 agent，不是 DSH 会话；桥既解析不到它，也不检查「这段是写给谁的」。
+  现在：正文第一行以「某某，」开头且名字在外部名单（**默认不启用**：在 `config.externalAgents` 里配好外部 agent 名字后才生效）
   → **`bridge_send` 和 `bridge_relay` 的 note 都直接拒绝**，且都在 `state`/读 surface/唤醒/入队**之前**，零副作用。
   名单**必填**：不给名单就不判，避免「XX说这个可以，」被误判成称呼。测试 46 条（新增 `addressee-guard` 6 条）。
 - **1.0.0**：**收官版**。三条判据（性能强 / 运转顺 / 精准定位）全部达标：
@@ -194,31 +197,31 @@ defaultRead: 6    # bridge_read 默认回看几条
   附带 `verdict.bridgeListMs` / `verdict.bridgeTargetMs`。实测（三跑中位）：**bridgeList 905 ms、bridgeTarget 446 ms、panel.render ≈890 ms**。
   另：`queueTtlMs` / `queueMaxAttempts` 进 config（默认仍是 30 分钟 / 3 次），补两条直接用例（TTL 过期进死信、到上限进死信），
   旧代码上两条都红。测试 38 条。
-- **0.11.0**：**标题改走内核投影缓存**（R3 归因 + 淬实现）——
+- **0.11.0**：**标题改走内核投影缓存**（R3 归因）——
   面板以前为拿 51 个标题要读 **240 MB / 13 万个 zstd 帧 / 12.8 秒**；现在先读 `sessionProjectionCache.cachedSnapshot(header, ['title'])`（零 I/O），
   只有没命中的才批量回落 `readTitleSnapshots`。`bridge_list` 同步走这条。
   **实测面板 `fresh=1`：19.52s → 0.84 / 0.86 / 0.81（中位 0.84s）**，51/51 标题与基线逐条一致、0 差异。
   ⚠️ 投影缓存是内核内部契约：服务缺失/抛错整体退回旧路径（慢但不坏），标题最多落后 ≤1 个 turn。
   测试 36 条（新增 `titles-cache.test.mjs` 5 条：全命中、部分命中、缓存服务缺失、抛错、title=null）。
-- **0.10.1**：刀复核 0.10.0 之后的收口（汐儿修的）——
+- **0.10.1**：外部复核 0.10.0 之后的收口（后续修复）——
   ① **跨树 relay 落死**：`!sameTree` 的活子代理不再掉进 `sc.prompt`（以前摘要还谎称「普通会话」）；
   ② `list()` 的 **缺项**逐条补查（不再把没报的当「醒」）、**形状**逐条验（`id` 写错不再被当合法 bulk）；
   ③ 同树 relay 降级入队补幂等键；`drainQueue` 对 `item.requestId` 缺失兜底；
   ④ 账本口径修正：`delivered.jsonl` 失败行、四本账（补 `dispatch-abort.jsonl`）、忙≠死信、重启即丢队列。
   测试 31 条（新增 4：2 条 list 回落、2 条同树/跨树）。三条新用例对 0.10.0 快照 **3 红 1 绿**（绿的是「别过度拦截」）。
-- **0.10.0**：v0.10 第一批（淬）——
+- **0.10.0**：v0.10 第一批——
   ① **幂等**：`requestId` 入队时铸一次、重试复用，直投失败入队也把原 id 带过去；内核按 `rpcId` 去重，
   不再出现「已受理但调用端抛错 → 重投成两遍」；
   ② **`bridge_list` 用 `sessionController.list()`** 一次拿 running，替掉 N+1 次 `state()`，
   `list` 缺失/抛错/形状不对自动退回老路；
   ③ README 口径对齐 + 补 TTL（30 分钟）/重试（3 次）/死信（内存 50、档案不设限）三个参数。
   测试 27 条（新增 7：3 条幂等、4 条 list 与降级）。
-- **0.9.2**：外部手（淬 / Goose）补的三处 P2 收尾 —— ① `bridge_synthesis` 用一次 `listSessions()` 建
+- **0.9.2**：外部协作者（Goose）补的三处 P2 收尾 —— ① `bridge_synthesis` 用一次 `listSessions()` 建
   id→kind 映射，子代理/探针的回答会标出类型，并单列「其中 N 份来自手」（零额外 RPC）；
   ② `bridge_plan list` 只对读得到的 `owner_kind=session` 标现状（已归档 / 不是会话），读不到静默，
   **故意不做硬校验**（plan 允许记还没创建的 id）；③ `bridge_wake` 补 fail-closed 回归两条、
   修正 probe-reuse 那条 10 秒用例的注释。测试 20 条。
-- **0.9.1**：只读复核（刀）挖出两条 P1、四条 P2，全修：
+- **0.9.1**：只读复核挖出两条 P1、四条 P2，全修：
   ① 自定义 `probeSlots` 绕过探针判据 → `kindOf` 带配置派生集合；
   ② 归档三态（`readArchivedInfo`：没有服务 / 查得到 / 真的不知道），不知道就拒；
   ③ `bridge_send` 对活着的子代理也拒（代码和 README 口径统一），relay 仍收活的；

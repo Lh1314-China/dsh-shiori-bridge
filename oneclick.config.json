@@ -1,0 +1,100 @@
+{
+  "name": "dsh-shiori-bridge",
+  "version": "1.1.0",
+  "title": "会话桥",
+  "summary": "在同一个 DSH 里跨会话工作：看得见别的会话在聊什么，给空闲会话递话或转答，按主脑名单调度，冷唤醒已有会话，并行派 1–5 个子代理并汇总结果。",
+  "capabilities": [
+    "14 个 bridge_* 工具：列会话/认身份/读摘录/列预设/主脑名单/递话/转答/改名/并行派发/对照/项目看板/恢复并投任务/冷唤醒探测/探针投话",
+    "两种对象分清楚：持久的会话 ≠ 一次性的子代理（bridge_target 先认人；bridge_dispatch 的 childId 只是指针，用完即收）",
+    "忙态排队不打断：目标正在跑时进内存队列，idle 后自动投；TTL 30 分钟、队列内最多 3 次、过期货进死信",
+    "并行分派 1–5 个子代理（tasks 各领一条，或 task + count 同一问题多份），收齐结果与状态，结束统一 dispose",
+    "bridge_synthesis 把 2–9 个会话的最新回答压成一致/分歧对照块（字符 bigram 相似度，不调模型）",
+    "bridge_roster 主脑名单（按会话 id 存，改名不掉）；左侧栏「会话桥」面板可看会话并勾选名单，与工具读同一份 roster.json",
+    "bridge_wake / bridge_plan_run / bridge_send 冷唤醒（恢复已有会话）；bridge_probe_turn 在固定探针槽位投话自测",
+    "四本账：delivered / dead / wake / dispatch-abort（~/.dsh/shiori-bridge/）",
+    "称呼闸：正文第一行以「某某，」开头且名字属于外部 agent 名单时，bridge_send / bridge_relay 直接拒绝、零副作用（config.externalAgents 可配）",
+    "能力降级：投影缓存 / sessionController.list / subagents.rootOf / 归档服务缺失时各有降级路径，判不出来宁可拒绝并说明",
+    "面板缓存 30 秒（?fresh=1 绕过）；/__bridge/diag 分段量尺（只读）"
+  ],
+  "limits": [
+    "只对同一个 DSH 进程里的会话生效；不跨工作区、不做远程投递",
+    "bridge_send / bridge_relay 对子代理：send 一律拒（活着也拒），relay 只递活着的；冷掉的手不复活",
+    "忙态排队只在内存：DSH 重启后未投出的队列项不保留；队列 TTL 30 分钟、最多重试 3 次；过期检查在每次 drain 时跑（没有单独的定时器）",
+    "bridge_plan 是内存草稿板（重启即清空；要留先用 dump 导出）",
+    "桥没有“新建任意持久会话”的工具：bridge_wake 带 session_id 是恢复已有会话；不带只造一次性探针并回收；bridge_plan_run 恢复已关闭会话；bridge_probe_turn 只投固定探针槽位（槽位会话会留在磁盘上、清不掉，数量由 probeSlots 封顶）",
+    "冷唤醒/投话/派发/恢复属于写操作；目标被归档、变成探针、读不到归档状态时拒投并可进死信",
+    "依赖的内核能力（sessionProjectionCache / subagents.rootOf / agents.get·create·resume 等）是可选服务，缺失时按 README「兼容性」表降级",
+    "跑测试不会碰真实浏览器/网络；真实会话上的投递与唤醒会改动会话状态，请按需使用"
+  ],
+  "coworkers": [],
+  "engines": [
+    {
+      "name": "Node.js >= 22",
+      "why": "DSH 0.2.2-rc.3 的运行要求；插件本身零 npm 依赖。"
+    },
+    {
+      "name": "DeepSeek Harness >= 0.2.1-rc.2 < 0.5.0",
+      "why": "以 package.json 的 engines / dsh.compatibility 为准；更高版本请先看兼容声明。"
+    }
+  ],
+  "next": "装完重启 DSH，直接说「另外几个会话在聊什么」让 agent 调 bridge_list；要主动调度就先用 bridge_roster 建主脑名单，再用 bridge_send / bridge_dispatch 派活。面板在左侧栏「会话桥」。",
+  "tools": [
+    {
+      "name": "bridge_list",
+      "what": "列出最近会话：标题、醒/睡、多久前开始（kind 可选 session/subagent/all）"
+    },
+    {
+      "name": "bridge_target",
+      "what": "投前认人：会话/子代理/探针、是否醒来/归档/可投"
+    },
+    {
+      "name": "bridge_read",
+      "what": "读某个会话最近几段对话（有截断）"
+    },
+    {
+      "name": "bridge_presets",
+      "what": "列出可用的 agent 预设名（给 bridge_dispatch 选人格）"
+    },
+    {
+      "name": "bridge_send",
+      "what": "给空闲会话递一句话并等回复；忙则排队不打断；冷会话先唤醒"
+    },
+    {
+      "name": "bridge_relay",
+      "what": "把 A 的最新回答转给 B，可等 B 回话"
+    },
+    {
+      "name": "bridge_rename",
+      "what": "按话题给醒着的会话改名"
+    },
+    {
+      "name": "bridge_dispatch",
+      "what": "并行派 1–5 个子代理，收齐结果与状态"
+    },
+    {
+      "name": "bridge_synthesis",
+      "what": "把 2–9 个会话的最新回答压成一致/分歧对照块"
+    },
+    {
+      "name": "bridge_plan",
+      "what": "内存项目板：add / update / list / remove / dump / restore"
+    },
+    {
+      "name": "bridge_plan_run",
+      "what": "恢复已关闭会话，交给它一件事并等它做完"
+    },
+    {
+      "name": "bridge_roster",
+      "what": "主脑名单：list / add / remove / clear / main / main-set"
+    },
+    {
+      "name": "bridge_wake",
+      "what": "探一个已关闭会话能否恢复；带 session_id 时只做恢复；不带只造一次性探针"
+    },
+    {
+      "name": "bridge_probe_turn",
+      "what": "在固定探针槽位投一句话，看它会不会自己跑一轮（写操作，会留槽位会话）"
+    }
+  ],
+  "toolCount": 14
+}

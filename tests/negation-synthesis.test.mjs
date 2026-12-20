@@ -5,8 +5,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-// 仓库根 = tests/ 的上一级。以前这里写死本机绝对路径（C:/Users/L1361/…），
-// 一到 CI 的 linux runner 就 ENOENT —— 2026-12-11 加 CI 时被淬抓出来。
+// 仓库根 = tests/ 的上一级。以前这里写死本机绝对路径（含用户名），
+// 一到 CI 的 linux runner 就 ENOENT —— 2026-12-11 加 CI 时被外部复核抓出来。
 const dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const NEW = path.join(dir, 'index.js')
 // 对照组备份不进仓库（135KB 的历史快照）；没有它就不跑对照，但要打印 SKIP，不装作跑过。
@@ -64,7 +64,7 @@ for (const r of rows) {
 }
 console.log('---')
 console.log('hasNegation(T1/T2) =', newMod.hasNegation(T1), '/', newMod.hasNegation(T2))
-// 对照组也要计入退出码（砚儿 2026-11-29：只打印 PASS/FAIL 不算测过）
+// 对照组也要计入退出码（2026-11-29：只打印 PASS/FAIL 不算测过）
 // 没有备份文件时（CI / 干净 clone）明确打印 SKIP，不冒充「跑过」。
 const controlOk = hasOld ? oldMod.negationDiffers(T1, T2) === false : null
 if (controlOk === false) bad += 1

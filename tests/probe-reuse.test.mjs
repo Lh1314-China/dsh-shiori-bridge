@@ -117,7 +117,7 @@ test('探针复用：磁盘上有、没有活 agent → 必须先 resume，才�
 });
 
 test('dispatch 超时：不裸抛，把每个子代理的 session/cursor 回传', async (t) => {
-  // 2026-11-29 砚儿：withTimeout 给定时器调了 unref()（生产里是对的，别拿超时拖住 DSH 退出），
+  // 2026-11-29：withTimeout 给定时器调了 unref()（生产里是对的，别拿超时拖住 DSH 退出），
   // 但测试进程没有别的句柄，事件循环立刻空 → 测试 6ms 就 cancelled。
   // 用 keep-alive 牵住事件循环。
   // ⚠️ 别以为 `timeout_ms: 300` 真的只等 300ms：execute 里是 `Math.max(10000, …)`，

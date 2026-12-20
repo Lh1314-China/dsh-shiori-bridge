@@ -204,7 +204,7 @@ test('归档的会话不投（拒绝时一条都不许发出去）', async () =>
   const { tools, calls } = makeHarness({ archived: ['session-main'] });
   const res = await tools.get('bridge_send').execute({ session_id: 'session-main', text: 'x' });
   assert.match(res?.summary ?? '', /已归档/);
-  assert.equal(calls.prompt.length, 0, '拒绝了就不能真投出去（刀 P2-6：原来只匹配文案）');
+  assert.equal(calls.prompt.length, 0, '拒绝了就不能真投出去（P2-6：原来只匹配文案）');
   assert.equal(calls.resume.length, 0);
 });
 
@@ -276,7 +276,7 @@ test('relay：递给冷的手要拒；来源是散掉的手仍然读得到', asy
 
   const bad = await relay.execute({ from: 'session-main', to: 'child-0001' }, exec);
   assert.match(bad?.summary ?? '', /✗ 不 relay/, '不能把话递给一只已经收掉的手');
-  assert.equal(calls.prompt.length, 0, '拒绝了就不能真投（刀 P2-6：原来只匹配文案）');
+  assert.equal(calls.prompt.length, 0, '拒绝了就不能真投（P2-6：原来只匹配文案）');
 
   const good = await relay.execute({ from: 'child-0001', to: 'session-main' }, exec);
   const out = good?.summary ?? '';
@@ -294,7 +294,7 @@ test('bridge_read 读一个散掉的手时，要说清读的是什么', async ()
   assert.ok(!/子代理/.test(main?.summary ?? ''), '普通会话不该被标成子代理');
 });
 
-// ── 刀（2026-12-10 只读复核）挖出来的四条，各钉一条 ──────────────────────────
+// ── 只读复核（2026-12-10）挖出来的四条，各钉一条 ──────────────────────────
 
 test('P1-1：配置里自定义的 probeSlots 也要认出是探针，不能当会话投', async () => {
   const { tools, calls } = makeHarness({

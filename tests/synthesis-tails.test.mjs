@@ -1,5 +1,5 @@
 // 桥 · bridge_synthesis 显示层：共识组 / 分歧组都要能露出结尾
-// 2026-11-29 砚儿复核：结尾 60 字只补给了共识组，分歧组被 max_chars 截掉结论就看不见了。
+// 2026-11-29 复核：结尾 60 字只补给了共识组，分歧组被 max_chars 截掉结论就看不见了。
 // 这份测试直接 import 真实 index.js、喂假 ctx 跑 execute —— 改坏了这里会红。
 // ⚠️ 第一行必须是 _isolate（ESM import 提升，env 必须在 index.js 求值前设好）
 import './_isolate.mjs'
@@ -56,7 +56,7 @@ check('a/b 并成共识', /共识/.test(out))
 check('结论相反 → 挂 ⚠', /⚠/.test(out))
 const tailLines = out.split('\n').filter((l) => /结尾：…/.test(l))
 check('共识组两份都给了结尾', tailLines.length >= 2, `实际 ${tailLines.length} 行`)
-check('分歧组的 c 也给了结尾（砚儿指出的那条）', /c/.test(out) && tailLines.length >= 3, `实际 ${tailLines.length} 行`)
+check('分歧组的 c 也给了结尾（复核指出的那条）', /c/.test(out) && tailLines.length >= 3, `实际 ${tailLines.length} 行`)
 check('分歧段里出现 c 的结尾行', /分歧[\s\S]*?会话c（c）\s*结尾：…/.test(out))
 
 // ── 对照：max_chars 放开，未截断就不该有结尾行 ───────────────

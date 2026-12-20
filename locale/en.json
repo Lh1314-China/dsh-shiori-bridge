@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session bridge",
-    "description": "Read-only bridge across sessions: list the most recent sessions, read a session's recent turns, and rename a session by topic. Nothing is sent to the other sessions."
+    "description": "Cross-session bridge: list recent sessions, read a session's recent turns, rename a session by topic; send a message to an idle session, relay an answer, wake a closed session, dispatch 1-5 subagents in parallel, compare answers, and keep an in-memory plan board. Operates only on sessions inside the same DSH."
   }
 }

@@ -1,7 +1,7 @@
 /**
- * dsh-shiori-bridge — 汐儿的桥 · 1.0.1
+ * dsh-shiori-bridge · 1.1.0
  *
- * 一条把「多个我」接起来的桥。八个工具，七个阶段长出来：
+ * 一条把「多个我」接起来的桥。十四个工具，逐步长出来：
  *
  * v0.1 看：
  *   bridge_list   最近若干会话：标题、醒/睡、多久前创建
@@ -28,14 +28,14 @@
  *   于是：bridge_list 默认只列会话（kind=subagent 单看手）；bridge_target 投前认人；
  *   投递类工具一律拒绝「把冷掉的手复活成会话」（wake / plan_run 早就在拒，这版补齐 send / relay / tryWake）。
  *
- * v0.9.1 收口（只读复核「刀」2026-12-10 挖的洞）：
+ * v0.9.1 收口（只读复核 2026-12-10 挖的洞）：
  *   ① 探针按 **config.probeSlots** 认，不只看 `bridge-probe-` 前缀（自定义槽位以前被当会话投）；
  *   ② 归档三态：没有服务=没归档，查得到=正常，**读失败=不知道 → 不投**（以前折成「没归档」放行）；
  *   ③ send 对**活着的子代理**也拒（代码/README 两套口径合成一套），relay 仍收活的（它就是要递话）；
  *   ④ 队列真投之前再认一次人：排队期间被归档 / 变探针 → 进死信，不闷头投；
  *   ⑤ wake 读不到 header 改为 fail-closed，并拒探针槽位；⑥ 删 relay 里一次重复 inspect。
  *
- * v0.9.2 外部手（淬）收尾：synthesis 标类型（一次 listSessions 建映射，不逐条 inspect）、
+ * v0.9.2 外部协作者收尾：synthesis 标类型（一次 listSessions 建映射，不逐条 inspect）、
  *   plan list 只标「读得到的 owner 现状」（step 明写不硬校验）、wake fail-closed 补两条回归。
  *
  * 两条硬规矩（血换来的）：
@@ -56,7 +56,7 @@ export const name = 'shiori-bridge';
 /**
  * 只用数组形式（文档和现装插件都是这么写的）。
  *
- * ⚠️ 豆包建议把 'agentPresets' 也加进来，保证服务就绪。**没有照做**，理由：
+ * ⚠️ 复核建议把 'agentPresets' 也加进来，保证服务就绪。**没有照做**，理由：
  * agentPresets 在契约里是 optional 服务，写进 inject 就是硬依赖——
  * 万一某个 profile 没挂 registry，整条插件会直接不激活，七个工具全没。
  * 现在用 ctx.get('agentPresets') 取，拿不到时只有 bridge_presets 这一个工具报错，
@@ -97,7 +97,7 @@ function ageText(createdAt, now) {
 
 // ── 主脑名单：哪些会话归这个主脑调用 ──────────────────────────────────
 // 按 session id 存，不按标题 —— 改名字不会掉出名单。
-// 2026-11-29 砚儿：数据根加环境变量覆盖口（照 driver 的 DSH_DRIVER_DIR），
+// 2026-11-29 复核：数据根加环境变量覆盖口（照 driver 的 DSH_DRIVER_DIR），
 // 测试必须把账本写到临时目录，不能污染生产。只改这一处，下面所有派生路径跟着走。
 const DATA_DIR = process.env.DSH_BRIDGE_DIR || join(homedir(), '.dsh', 'shiori-bridge');
 // 硬闸门：测试进程（node --test 会给子进程设 NODE_TEST_CONTEXT）没指定目录就直接炸，
@@ -112,7 +112,7 @@ const ROSTER_FILE = join(ROSTER_DIR, 'roster.json');
 //   { sessions: [id...], mainBrain: id|null, updatedAt: ISO }
 // ⚠️ 任何一次写入都必须把别的字段带上，否则会被覆盖掉 —— 这是「工具管字段，
 //    别手写文件被下次覆盖」的关键。下面 writeRoster 会先读再写，保住 mainBrain。
-const DEFAULT_MAIN_BRAIN = 'session-0fd1ce1c-2e60-47c9-9abf-d0e2c01ef036';
+const DEFAULT_MAIN_BRAIN = null; // 不写死任何会话 id：主脑由 roster.json / 面板 / bridge_roster main-set 设置
 
 function readRosterFile() {
   const empty = { sessions: [], mainBrain: null, updatedAt: null };
@@ -174,7 +174,7 @@ function writeRoster(ids) {
   return writeRosterFile({ sessions: ids, mainBrain: cur.mainBrain });
 }
 
-/** 主脑地址：优先配置里的 mainBrain，读不到退回默认值 */
+/** 主脑地址：读 roster.json 的 mainBrain；未设置时为 null */
 function readMainBrain() {
   const f = readRosterFile();
   return f.mainBrain || DEFAULT_MAIN_BRAIN;
@@ -409,11 +409,11 @@ function labelOf(answer) {
 const KIND_LABEL = { session: '会话', subagent: '子代理', probe: '探针', unknown: '认不出' };
 
 /**
- * 判据只有一条，但「探针」有**两个来源**（刀 2026-12-10 P1-1 抓的口子）：
+ * 判据只有一条，但「探针」有**两个来源**（2026-12-10 P1-1 抓的口子）：
  *   ① 默认命名：id 以 `bridge-probe-` 开头；
  *   ② 配置里的自定义 probeSlots：名字随便起，前缀根本认不出来。
  * 所以 probeIds 必须由 apply 从 config 里派生后传进来 —— 只看前缀的话，
- * 自定义槽位会被当成会话唤醒并投话（刀用 mock 实测过）。
+ * 自定义槽位会被当成会话唤醒并投话（用 mock 实测过）。
  */
 function kindOfSession(header, probeIds = null) {
   if (!header || typeof header !== 'object') return 'unknown';
@@ -425,7 +425,7 @@ function kindOfSession(header, probeIds = null) {
 }
 
 /**
- * 归档状态是**三态**，不是两态（刀 2026-12-10 P1-2）：
+ * 归档状态是**三态**，不是两态（2026-12-10 P1-2）：
  *   known=true, ids=null   → 这个 profile 没有归档服务，归档不成立 → 视为「没归档」
  *   known=true, ids=Set    → 正常，查得到
  *   known=false, ids=null  → 服务在、但调用抛错 / 返回形状不对 → **真的不知道**
@@ -649,7 +649,7 @@ function labelTarget(d) {
  * 投递前的统一闸。ok=false 时 why 必须写清「它是什么 + 该怎么做」，
  * 因为调用方拿到的只有这句话。
  *
- * mode 决定「活着的子代理」怎么算（刀 P2-1：代码和 README 原本两套口径）：
+ * mode 决定「活着的子代理」怎么算（P2-1：代码和 README 原本两套口径）：
  *   send  → 手不是会话，**活着也不收**（要给手递话只能同树 relay）
  *   relay → 活着的子代理正是它要递的对象，只挡冷掉的
  */
@@ -773,7 +773,7 @@ function normalizePresets(args, count) {
  * 用来比较两段话"像不像"——纯规则，不调模型，不花 token，不会卡。
  *
  * ⚠️ 只留汉字 / 字母 / 数字，**标点全部丢掉**。
- * 2026-11-18 豆包实测：不去标点的话，「胃、」「、宵」这种标点 bigram 会混进交集，
+ * 2026-11-18 实测：不去标点的话，「胃、」「、宵」这种标点 bigram 会混进交集，
  * 等于标点在悄悄帮忙抬分。
  */
 function bigrams(text) {
@@ -796,12 +796,12 @@ function jaccard(a, b) {
 /**
  * 字面相似度看不见否定。
  *
- * 2026-11-18 豆包实测：「白饭暖胃」vs「白饭不暖胃」的 Jaccard 是 0.40，
+ * 2026-11-18 实测：「热汤暖胃」vs「热汤不暖胃」的 Jaccard 是 0.40，
  * 越过阈值就会被并成「共识」——**而它们正好相反**。
  * 所以这里补一道粗筛：一句话带否定、另一句不带，就标出来让主脑自己看。
  * 不是理解语义，只是提醒「这组里有人说过『不』」。
  *
- * ⚠️ 但单字命中会误伤（豆包第二轮实测）：
+ * ⚠️ 但单字命中会误伤（进一步实测）：
  *   「这道菜不错」——「不错」其实是肯定
  *   「非常推荐」——「非常」不是否定
  *   「别人都说好」——「别人」不是否定
@@ -861,7 +861,7 @@ function negationDiffers(a, b) {
 const PLAN_STATUSES = ['todo', 'doing', 'blocked', 'done'];
 /**
  * owner 必须带类型。
- * 豆包 v0.7 复核 D 条：owner 若是无类型字符串，将来真要投递时
+ * 复核 D 条：owner 若是无类型字符串，将来真要投递时
  * 代码分不清那是会话 id、子代理名还是 preset 名，容易叫错对象。
  */
 const OWNER_KINDS = ['session', 'subagent', 'preset', 'human'];
@@ -894,15 +894,15 @@ function normalizeDispatchTasks(args) {
 }
 
 // 称呼闸（2026-12-11 事故）：
-//   涵儿写给 Goose agent「淬」的五条派单，被 bridge_send 当成普通会话消息
+//   用户写给某个 agent 的若干条派单，被 bridge_send 当成普通会话消息
 //   投进了「修桥」那个会话（delivered.jsonl 里五条 kind=send、from 为空），
-//   桥当时一句话都没拦 —— 因为淬是**另一个程序里的 agent**，不是 DSH 会话，
+//   桥当时一句话都没拦 —— 因为对方是**另一个程序里的 agent**，不是 DSH 会话，
 //   桥既解析不到它，也没有「这段不是写给目标的」这道检查。
 //   所以：正文第一行以「某某，」开头，而那个名字是已知外部 agent 时，拒绝投递。
-const DEFAULT_EXTERNAL_ADDRESSEES = ['淬', '刀', '砚', '寒', '允'];
+const DEFAULT_EXTERNAL_ADDRESSEES = []; // 默认不启用；在 config.externalAgents 里配外部 agent 名字后才拦截
 
 /**
- * 取正文第一行的称呼，**只有在名单里才算**（「淬，…」→「淬」；「淬说…」→ null）。
+ * 取正文第一行的称呼，**只有在名单里才算**（「某某，…」→「某某」；「某某说…」→ null）。
  * 名单是必需的：不点名名单的话，「XX说这个可以，」这种普通句子会被误判成称呼。
  */
 export function leadingAddressee(text, names) {
@@ -935,8 +935,8 @@ export function apply(ctx, config = {}) {
   };
   const queueTtlMs = clampInt(config?.queueTtlMs, 1000, 24 * 60 * 60 * 1000, QUEUE_TTL_MS);
   const queueMaxAttempts = clampInt(config?.queueMaxAttempts, 1, 10, 3);
-  // 外部 agent 名单（称呼闸用）：这些名字属于**别的程序里的 agent**（Goose 的淬、
-  // 桌面的砚/允…），不是 DSH 会话。写给它们的正文不许被 bridge_send 投进会话。
+  // 外部 agent 名单（称呼闸用）：这些名字属于**别的程序里的 agent**（如外部协作者、
+  // 桌面助手等），不是 DSH 会话。写给它们的正文不许被 bridge_send 投进会话。
   const externalAddressees = (() => {
     const list = Array.isArray(config?.externalAgents) ? config.externalAgents : DEFAULT_EXTERNAL_ADDRESSEES;
     return new Set(list.map((v) => String(v ?? '').trim()).filter(Boolean));
@@ -951,7 +951,7 @@ export function apply(ctx, config = {}) {
     const n = Math.min(9, Math.max(1, Number(config?.probeCount) || 3));
     return Array.from({ length: n }, (_, i) => `bridge-probe-${i + 1}`);
   })();
-  // ⚠️ 探针名单以**配置**为准，不以命名前缀为准（刀 P1-1）：
+  // ⚠️ 探针名单以**配置**为准，不以命名前缀为准（P1-1）：
   //    config.probeSlots 可以叫 `my-probe-1`，只看前缀会把它当会话唤醒并投话。
   const probeIds = new Set(probeSlots);
   const kindOf = (header) => kindOfSession(header, probeIds);
@@ -962,7 +962,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => {
     const disposers = [];
 
-    // 归档三态：known=false 就是「不知道」，不能折成「没归档」（刀 P1-2）。
+    // 归档三态：known=false 就是「不知道」，不能折成「没归档」（P1-2）。
     // 逻辑在模块级 readArchivedInfo（面板路由也用同一份，别两处各写一遍）。
     const readArchived = () => readArchivedInfo(ctx);
 
@@ -1010,7 +1010,7 @@ export function apply(ctx, config = {}) {
         const all = everySession.filter((r) =>
           kindWant === 'session' ? !isSubRec(r) : kindWant === 'subagent' ? isSubRec(r) : true,
         );
-        // 探针槽位按**配置**认，不按前缀认（刀 P1-1：自定义 probeSlots 前缀认不出来）
+        // 探针槽位按**配置**认，不按前缀认（P1-1：自定义 probeSlots 前缀认不出来）
         const isProbe = (r) => kindOf(r.header) === 'probe';
         const probeCount = all.filter(isProbe).length;
         const plain = all.filter((r) => !isProbe(r));
@@ -1062,7 +1062,7 @@ export function apply(ctx, config = {}) {
         if (scSvc && typeof scSvc.list === 'function') {
           try {
             const value = await scSvc.list({}, new AbortController().signal);
-            // 刀 P2-2：只验 Array.isArray 太浅 —— item 形状不对（key 写错 / running 不是 bool）
+            // P2-2：只验 Array.isArray 太浅 —— item 形状不对（key 写错 / running 不是 bool）
             // 会被静默当成「醒」。逐条验形状，有一条不合格就整体弃用 bulk、退回逐条 state。
             const items = value?.items;
             const shapeOk =
@@ -1100,7 +1100,7 @@ export function apply(ctx, config = {}) {
               }),
           );
         }
-        // 刀 P2-1：list() 可能**没报**某条（可见性过滤 / 刚建还没进列表）——
+        // P2-1：list() 可能**没报**某条（可见性过滤 / 刚建还没进列表）——
         // 缺的不能直接当「醒」，逐条 state() 补一次；只补缺的那几条，别整排重来。
         if (bulkState && scSvc && typeof scSvc.state === 'function') {
           const missing = picked.filter((r) => r.live && !bulkState.has(r.header.id));
@@ -1121,7 +1121,7 @@ export function apply(ctx, config = {}) {
           }
         }
         // 跑/醒：bulk 里有这条就以它为准，没有就用逐条补查的结果，再没有按「醒」。
-        // 「睡」仍然看 listSessions 的 live：SessionSummary 虽然有 agentAvailable（刀指出的注释错误），
+        // 「睡」仍然看 listSessions 的 live：SessionSummary 虽然有 agentAvailable（复核指出的注释错误），
         // 但 list() 是按可见性过滤的，没报不等于没活，所以「睡」不拿它判。
         const isRunning = (id) =>
           bulkState && bulkState.has(id)
@@ -1210,7 +1210,7 @@ export function apply(ctx, config = {}) {
           };
         }
         const roster = new Set(readRoster());
-        // 两种投递方式各问一次：send 和 relay 对「活着的子代理」口径不同（刀 P2-1）
+        // 两种投递方式各问一次：send 和 relay 对「活着的子代理」口径不同（P2-1）
         const checkSend = deliveryCheck(d, { mode: 'send' });
         const checkRelay = deliveryCheck(d, { mode: 'relay' });
         const kindNote =
@@ -1288,7 +1288,7 @@ export function apply(ctx, config = {}) {
         if (action === 'list') {
           const brain = readMainBrain();
           if (!ids.length) {
-            return { summary: `主脑名单是空的。\n  主脑：${brain}\n  文件：${ROSTER_FILE}` };
+            return { summary: `主脑名单是空的。\n  主脑：${brain ?? '（未设置）'}\n  文件：${ROSTER_FILE}` };
           }
           const titles = new Map();
           try {
@@ -1302,7 +1302,7 @@ export function apply(ctx, config = {}) {
           for (let i = 0; i < ids.length; i += 1) {
             const id = ids[i];
             const t = titles.get(id);
-            // 名单里混进过期条目（手 / 探针 / 已归档的会话）时要看得见，别让人以为都能叫（刀 P2-3）
+            // 名单里混进过期条目（手 / 探针 / 已归档的会话）时要看得见，别让人以为都能叫（P2-3）
             let mark = '';
             try {
               const d = await describeTarget(ctx, id, { kindOf });
@@ -1364,8 +1364,8 @@ export function apply(ctx, config = {}) {
           const file = readRosterFile();
           return {
             summary:
-              `主脑：${readMainBrain()}\n` +
-              `  来源：${file.mainBrain ? 'roster.json 的 mainBrain' : '默认值（配置里没写）'}\n` +
+              `主脑：${readMainBrain() ?? '（未设置）'}\n` +
+              `  来源：${file.mainBrain ? 'roster.json 的 mainBrain' : '未设置（roster.json 无 mainBrain）'}\n` +
               `  文件：${ROSTER_FILE}`,
           };
         }
@@ -1399,7 +1399,7 @@ export function apply(ctx, config = {}) {
     // 底层走 sessionController（不认子代理树，只认 sessionId），
     // 和 bridge_probe_turn 同一条路 —— 所以它能碰到独立顶层会话。
     // 闸只有一条：**只投会话**（子代理活着也不收，要用 relay）；忙不忙不拦——
-    // running=true 的进队列等它闲下来（0.4 起就是排队，不是拒绝；旧注释写错了，刀 2026-12-10 指出）。
+    // running=true 的进队列等它闲下来（0.4 起就是排队，不是拒绝；旧注释写错了，2026-12-10 指出）。
     disposers.push(ctx.tools.register({
       name: 'bridge_send',
       description: [
@@ -1439,7 +1439,7 @@ export function apply(ctx, config = {}) {
 
         // ① 认人 + 闸：这一步同时回答「它是不是会话」「读不读得到」「归没归档」。
         //    以前只问「读不读得到」，于是冷掉的子代理（手）会被 tryWake 复活成会话。
-        //    ⚠️ send 对**活着的子代理**也拒（刀 P2-1：代码和 README 原本两套口径）——
+        //    ⚠️ send 对**活着的子代理**也拒（P2-1：代码和 README 原本两套口径）——
         //    手不是会话；要给手递话只有同树 relay 一条路。
         const target = await describeTarget(ctx, sid, { kindOf });
         const check = deliveryCheck(target, { mode: 'send' });
@@ -1452,8 +1452,8 @@ export function apply(ctx, config = {}) {
           };
         }
 
-        // ② 称呼闸：写给外部 agent（淬/砚/允…）的正文，不许落进 DSH 会话。
-        //    依据 2026-12-11 事故：五条「淬，…」的派单被投进了修桥会话。
+        // ② 称呼闸：写给外部 agent 的正文，不许落进 DSH 会话。
+        //    依据 2026-12-11 事故：五条「某某，…」的派单被投进了会话。
         //    这道闸在 state/唤醒/入队**之前**，拒绝时零副作用。
         const addressee = leadingAddressee(text, externalAddressees);
         if (addressee) {
@@ -2023,7 +2023,7 @@ export function apply(ctx, config = {}) {
 
         // 3) 投递
         const note = String(args?.note ?? '').trim();
-        const body = `${note ? `${note}\n\n` : ''}[另一个汐儿的回答]\n${clip(last, 1200)}`;
+        const body = `${note ? `${note}\n\n` : ''}[另一个会话的回答]\n${clip(last, 1200)}`;
 
         // ⚠️ 先判路，别硬走续体：
         //   · 目标与我在同一棵 subagent 树 → sendMessage（续体路径）
@@ -2052,7 +2052,7 @@ export function apply(ctx, config = {}) {
           sameTree = false; // 判不出来就当普通会话，走安全的那条
         }
 
-        // ⚠️ 刀 2026-12-10 P1-1：README 与工具描述都写着「子代理只有同树能递」，
+        // ⚠️ 2026-12-10 P1-1：README 与工具描述都写着「子代理只有同树能递」，
         //    但代码以前没落这条 —— 跨树的活子代理会掉进 sc.prompt，摘要还谎称「普通会话」。
         //    现在落死：跨树的子代理不 relay。同树的走上面 sendMessage；
         //    跨树的要么让它自己 relay，要么递给人（会话）。
@@ -2108,7 +2108,7 @@ export function apply(ctx, config = {}) {
               };
             }
             // 同树投递失败（目标状态变了 / 受限）→ 降级入队，别让这半句凭空消失。
-            // 刀 P2-3：降级这条路以前没有 requestId（sendMessage 的落账用的是常量）。
+            // P2-3：降级这条路以前没有 requestId（sendMessage 的落账用的是常量）。
             // 这里铸一个**属于这条 queue item 的**幂等键：它自己的重试可以复用。
             const fallbackRid = `bridge-relay-fb-${Date.now().toString(36)}-${Math.random()
               .toString(36)
@@ -2131,7 +2131,7 @@ export function apply(ctx, config = {}) {
           if (!sc) throw new Error('没有 sessionController —— 普通会话这条路投不出去');
 
           // 「读不读得到」上面 describeTarget(toTarget) 已经查过了（kind 能认出来就说明 header 读到了），
-          // 这里不再重查一遍 —— 多一次 RPC，而且拿的是另一套判据（刀 P2-4）。
+          // 这里不再重查一遍 —— 多一次 RPC，而且拿的是另一套判据（P2-4）。
 
           let st;
           try {
@@ -2426,7 +2426,7 @@ export function apply(ctx, config = {}) {
           alone.forEach((g) => {
             const m = g[0];
             lines.push(`· ${labelWithKind(m)}：${m.text}`);
-            // 2026-11-29 砚儿复核：结尾 60 字只补给了共识组 —— 分歧组同样会被 max_chars
+            // 2026-11-29 复核：结尾 60 字只补给了共识组 —— 分歧组同样会被 max_chars
             // 截掉结论，同一个坑在两处。截断过就补结尾。
             if (String(m.full).length > maxChars) {
               lines.push(`    · ${labelWithKind(m)} 结尾：…${String(m.full).slice(-60)}`);
@@ -2571,7 +2571,7 @@ export function apply(ctx, config = {}) {
           if (!item) throw new Error(`没有 ${id} 这个任务`);
 
           // ⚠️ 先全部校验，一个不过就一个都不改。
-          // 豆包 v0.7.1 复核抓到的「报错了却已经改了一半」就是原来的写法：
+          // 外部复核抓到的「报错了却已经改了一半」就是原来的写法：
           // status / owner / note / task 先落盘了，最后才查 deps 成环，一抛错，前面全白改。
           let nextStatus = item.status;
           let nextOwner = item.owner;
@@ -2671,7 +2671,7 @@ export function apply(ctx, config = {}) {
         if (action === 'remove') {
           const id = String(args?.id ?? '').trim();
           if (!PLANS.has(id)) throw new Error(`没有 ${id} 这个任务`);
-          // 豆包 v0.7 复核 A3：删掉还在被依赖的任务，依赖方会永久卡死且一声不吭。
+          // 复核 A3：删掉还在被依赖的任务，依赖方会永久卡死且一声不吭。
           // 宁愿拒绝，也不留一个看不见的死结。
           const dependents = [...PLANS.values()].filter((r) => r.deps.includes(id));
           if (dependents.length) {
@@ -2858,7 +2858,7 @@ export function apply(ctx, config = {}) {
         for (const r of rows) counts[r.status] = (counts[r.status] ?? 0) + 1;
         lines.push('', `统计：${Object.entries(counts).map(([k, v]) => `${k}=${v}`).join('  ')}`);
 
-        // ready 分三段（豆包 v0.7 复核 B）：
+        // ready 分三段（复核 B）：
         // 「依赖失效」和「依赖没做完」是两件事，以前都算成「没完成」，会让任务永久卡死还不吭声。
         const ready = [];
         const broken = [];
@@ -2978,7 +2978,7 @@ export function apply(ctx, config = {}) {
           }
           if (!presetsSvc && !presetErr) presetErr = '没有 agentPresets 服务';
 
-          // ⚠️ 刀 P2-5：读不到 header 就是「认不出它是什么」——不许 fail-open 往下 resume。
+          // ⚠️ P2-5：读不到 header 就是「认不出它是什么」——不许 fail-open 往下 resume。
           //    以前这里只把错记进 presetErr，接着 origin 是空串、origin==='subagent' 不成立，照样拉起来。
           if (!obsHeader) {
             throw new Error(
@@ -2987,7 +2987,7 @@ export function apply(ctx, config = {}) {
           }
 
           // 子代理会话是「手」，不是「另一个我」；探针槽位也不是会话（和 plan_run 齐口径）。
-          // 判据用 kindOf：它认得配置里的自定义 probeSlots，不只看前缀（刀 P1-1）。
+          // 判据用 kindOf：它认得配置里的自定义 probeSlots，不只看前缀（P1-1）。
           // ⚠️ 只对**人点名要拉的那个会话**判：不给 session_id 时下面自己造的临时探针
           //    本来就该叫 bridge-probe-*，不能被自己的判据挡掉。
           if (wanted) {
@@ -3816,7 +3816,7 @@ export function apply(ctx, config = {}) {
         const item = shiftQueue(sid); // ← 吃返回值，别用旧引用
         if (!item) return;
 
-        // ⚠️ 刀 P2-2：排队是「投递被推迟」，不是「投递被批准」。
+        // ⚠️ P2-2：排队是「投递被推迟」，不是「投递被批准」。
         //    排队到真投之间可能过了 30 分钟：它可能被归档、被当成探针、甚至根本不是会话了。
         //    所以真投之前再认一次人 —— 不通过就进死信，写清原因，绝不闷头投。
         try {
@@ -3833,7 +3833,7 @@ export function apply(ctx, config = {}) {
         }
 
         // requestId 不在这里铸：入队时（enqueueFor）就铸好了，重试用同一个 —— 幂等键
-        // 刀 P2-3：正常路径只可能是 enqueueFor 写进来的（一定有 requestId）；
+        // P2-3：正常路径只可能是 enqueueFor 写进来的（一定有 requestId）；
         // 但热重载留下的旧队列 / 将来有人直接 push PENDING 时可能是 undefined —— 兜一下，
         // 别让一条 undefined 的 prompt 把内核幂等弄成「每次都算新请求」。
         const requestId =
@@ -4111,7 +4111,7 @@ export function apply(ctx, config = {}) {
           if (action === 'add') {
             if (!sid) return send({ ok: false, error: 'sessionId required' }, 400);
             if (!ids.includes(sid)) {
-              // ⚠️ 刀 P2-3：面板这条路以前直接 push，跟工具那头两套口径。
+              // ⚠️ P2-3：面板这条路以前直接 push，跟工具那头两套口径。
               //    名单只收「可长期调用的会话」——手、探针、归档的、抄错的都不进。
               const d = await describeTarget(ctx, sid, { kindOf });
               if (d.kind !== 'session') {

@@ -42,29 +42,19 @@ window.__ModuleLoader__.load({
       return res.json();
     }
 
-    // ── 侧栏图标：一座桥 ─────────────────────────────────────────
+    // ── 侧栏图标：默认图（与 512px icon.jpg 同源，内嵌 96px 版） ─────────────
+    const BRIDGE_ICON = 'data:image/jpeg;base64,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';
+
     function BridgeIcon() {
-      return h(
-        'svg',
-        {
-          viewBox: '0 0 24 24',
-          width: 18,
-          height: 18,
-          'aria-hidden': true,
-          style: { display: 'block' },
-        },
-        h('path', {
-          d: 'M3 16 Q12 5 21 16',
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: 1.8,
-          strokeLinecap: 'round',
-          opacity: 0.9,
-        }),
-        h('circle', { cx: 3, cy: 16, r: 2, fill: 'currentColor' }),
-        h('circle', { cx: 21, cy: 16, r: 2, fill: 'currentColor' }),
-        h('circle', { cx: 12, cy: 9, r: 1.4, fill: 'currentColor' }),
-      );
+      return h('img', {
+        src: BRIDGE_ICON,
+        width: 18,
+        height: 18,
+        alt: '会话桥',
+        'aria-hidden': true,
+        draggable: false,
+        style: { display: 'block', borderRadius: 4, objectFit: 'cover' },
+      });
     }
 
     // ── 主面板 ──────────────────────────────────────────────────
@@ -211,7 +201,7 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         { style: S.page },
-        h('h1', { style: S.h1 }, '汐儿的桥'),
+        h('h1', { style: S.h1 }, '会话桥'),
         h(
           'p',
           { style: S.sub },
@@ -284,7 +274,7 @@ window.__ModuleLoader__.load({
               name: 'sidebar.panellist',
               id: 'bridge-panel',
               order: 55,
-              label: '汐儿的桥',
+              label: '会话桥',
             },
             BridgeIcon,
           ),

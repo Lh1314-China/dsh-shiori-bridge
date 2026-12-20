@@ -1,6 +1,6 @@
 // 回归测试：bridge_wake 读不到目标 header 时必须 fail-closed（不许 resume）。
 //
-// 2026-12-10 现场（刀 P2-5）：以前 observeSession 抛错只把原因记进 presetErr，
+// 2026-12-10 现场（P2-5）：以前 observeSession 抛错只把原因记进 presetErr，
 // 接着 origin 是空串 → origin==='subagent' 不成立 → 照样 agents.resume 把目标拉起来。
 // 结果是一只「认不出是什么」的东西被唤醒成会话（可能是子代理 / 探针 / 根本不存在）。
 // 现在要求：读不到 header 就停，返回里写清「读不到 … header」，resume 一次都不许调。

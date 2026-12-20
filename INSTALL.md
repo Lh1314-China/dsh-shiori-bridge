@@ -1,9 +1,9 @@
-# 安装 dsh-shiori-bridge（汐儿的桥）
+# 安装 dsh-shiori-bridge
 
 跨会话通信插件：一个会话能看见别的会话在聊什么，把不同任务派给几个子代理并行去干，
 并把持久的「会话」和一次性的「子代理」分清楚。
 
-要求：DeepSeek Harness（Cordis 内核）、Node.js >= 20。只对**同一个 DSH 进程**里的会话生效。
+要求：DeepSeek Harness（Cordis 内核）、Node.js >= 22。只对**同一个 DSH 进程**里的会话生效。兼容范围以 `package.json` 的 `engines` / `dsh.compatibility` 为准。
 
 ---
 
@@ -13,52 +13,28 @@
 
 profile 目录默认在 `%USERPROFILE%\.dsh\profiles\<名字>`（Windows 上通常是 `desktop`）。
 
-**方式 A：解压（一键包）**
+**方式 A：一键包（推荐）**
 
-把 `dsh-shiori-bridge-0.11.1-oneclick.zip` 解压到：
-
-```text
-<profile>\node_modules\dsh-shiori-bridge\
-```
-
-解压后这个目录里应能直接看到 `index.js`、`cordis.patch.yml`、`package.json`、`locale\` 等文件
-（不要再套一层同名文件夹）。
+解压 `dsh-shiori-bridge-<版本>-oneclick.zip`，运行里面的 `install.ps1`（或 `install.cmd`）。
+脚本会把这个包里的 tgz 装进指定 profile，并把它写进 `dsh.profile.bundles`；具体参数和干跑方式见包内 `README.md`。
 
 **方式 B：npm 安装（有 tgz 或已发布）**
 
-在 profile 目录里执行：
+在 profile 目录里执行（文件名以实际附带的 tgz 为准）：
 
 ```bat
 cd %USERPROFILE%\.dsh\profiles\desktop
-npm i .\dsh-shiori-bridge-0.11.1.tgz
+npm i .\dsh-shiori-bridge-<版本>.tgz
 ```
 
-或从 npm 装（发布后）：`npm i dsh-shiori-bridge`。
+或从 npm 装：`npm i dsh-shiori-bridge@latest`。
 
-### 第 2 步：把它写进 profile 的 bundles
+### 第 2 步：确认它在 profile 的 bundles 里
 
-打开 `<profile>\package.json`，在 `dsh.profile.bundles` 里加一行 `"dsh-shiori-bridge"`：
+CLI / 一键包会把它写进 `<profile>\package.json` 的 `dsh.profile.bundles`：
+那一行应是 `"dsh-shiori-bridge"`，`dependencies` 里对应一条由 npm 写入的版本。
+如果手动安装，就把 `"dsh-shiori-bridge"` 加进 bundles；版本号以 `package.json` 为准，不要手抄。
 
-```json
-{
-  "name": "dsh-profile-desktop",
-  "private": true,
-  "dependencies": {
-    "dsh-shiori-bridge": "0.11.1"
-  },
-  "dsh": {
-    "profile": {
-      "bundles": [
-        "@deepseek-ai/dsh-base",
-        "@deepseek-ai/dsh-web-app",
-        "dsh-shiori-bridge"
-      ]
-    }
-  }
-}
-```
-
-用 `npm i` 装的话，`dependencies` 那行 npm 会自己写；解压方式则手动补上。
 也可以用 CLI 一条命令代替手改：
 
 ```bat
@@ -123,3 +99,4 @@ dsh plugin --profile desktop remove dsh-shiori-bridge
 
 - 面板与诊断端点**没有鉴权**，只在本机用，别把 DSH 的端口暴露到局域网。
 - 桥不跨工作区、不做远程投递；它只编排**同一个 DSH 里**的会话与子代理。
+- 称呼闸（拦截写给外部 agent 的消息）**默认不启用**（名单为空）：要启用，在 profile 的 `cordis.patch.yml` 里给本插件加 `externalAgents: ['外部助手名', ...]`。默认主脑也**未设置**：用 `bridge_roster main-set <会话 id>` 指定。
